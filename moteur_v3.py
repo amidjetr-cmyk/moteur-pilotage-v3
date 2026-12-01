@@ -18,8 +18,7 @@ Commandes
   calendrier      séance de référence, mode d'exécution, séances manquées
   executer        pipeline complet : validation, mesures, règles, diagnostic,
                   scénarios, notifications, nouvel état, brouillon de rapport
-  confirmer       enregistre le résultat d'un envoi de notification
-  acquitter       enregistre l'acquittement d'événements par l'utilisateur
+                  (les notifications remises dans a_envoyer sont marquées envoyées)
   verifier-etat   contrôle d'intégrité et de schéma d'un état
   migrer-v2       construit l'état V3 initial à partir d'un extrait du journal V2
   contenu-bloc    chaîne JSON du bloc d'état, prête à coller dans l'appel d'écriture du journal
@@ -34,15 +33,14 @@ import datetime as dt
 import hashlib
 import json
 import math
-import random
 import re
 import statistics
 import sys
 from zoneinfo import ZoneInfo
 
-VERSION = "3.0.0-rc4"
+VERSION = "3.0.0-rc5"
 SCHEMA_ETAT = "etat-pilotage-v3"
-VERSION_SCHEMA_ETAT = "3.0.0"
+VERSION_SCHEMA_ETAT = "3.1.0"      # 3.1 : booléen envoye, plus d'archives ni de performance (3.0 lu et converti)
 SCHEMA_PARAMS = "params-pilotage-v3"
 
 PARIS = ZoneInfo("Europe/Paris")
@@ -299,11 +297,6 @@ def fermetures_anticipees_euronext(annee: int) -> set:
     return {d for d in (dt.date(annee, 12, 24), dt.date(annee, 12, 31)) if d.weekday() < 5}
 
 
-def est_jour_fixing_bce(d: dt.date) -> bool:
-    """La BCE ne publie pas de taux de référence les jours de fermeture TARGET."""
-    return d.weekday() < 5 and d not in feries_euronext(d.year)
-
-
 def est_seance(d: dt.date, marche: str = "XNYS") -> bool:
     if d.weekday() >= 5:
         return False
@@ -363,34 +356,25 @@ def seances_entre(apres: dt.date | None, jusqua: dt.date, marche="XNYS", limite=
     return sorted(out)
 
 
-def determiner_mode(maintenant, derniere_officielle=None, verrou=None, run_id=None,
-                    marge_min=15, verrou_minutes=45) -> dict:
-    """Mode d'exécution : OFFICIEL, RATTRAPAGE, ALLEGE ou CONTROLE (+ hebdo)."""
+def determiner_mode(maintenant, derniere_officielle=None, marge_min=15) -> dict:
+    """Mode d'exécution : OFFICIEL, RATTRAPAGE, ALLEGE ou CONTROLE (+ hebdo).
+    Une séance déjà traitée (derniere_officielle) n'est jamais retraitée : c'est la
+    seule garde contre une double exécution."""
     m = lire_instant(maintenant).astimezone(UTC)
     cible = derniere_seance_cloturee(m, "XNYS", marge_min)
     jour_ny = m.astimezone(NEW_YORK).date()
     jour_paris = m.astimezone(PARIS).date()
     dernier = lire_date(derniere_officielle)
     manquees = seances_entre(dernier, cible)
-    raison = ""
-    if verrou and verrou.get("run_id") and verrou.get("run_id") != run_id:
-        age = (m - lire_instant(verrou["depuis"])).total_seconds() / 60
-        if age < verrou_minutes:
-            mode, raison = "CONTROLE", f"verrou détenu par {verrou['run_id']} depuis {age:.0f} min"
+    if dernier is not None and dernier >= cible:
+        if jour_ny.weekday() < 5 and not est_seance(jour_ny):
+            mode, raison = "ALLEGE", "jour férié US : séance déjà traitée"
         else:
-            mode, raison = None, f"verrou expiré ({age:.0f} min) ignoré"
+            mode, raison = "CONTROLE", "séance cible déjà traitée"
+    elif len(manquees) > 1:
+        mode, raison = "RATTRAPAGE", f"{len(manquees) - 1} séance(s) manquée(s)"
     else:
-        mode = None
-    if mode is None:
-        if dernier is not None and dernier >= cible:
-            if jour_ny.weekday() < 5 and not est_seance(jour_ny):
-                mode, raison = "ALLEGE", raison or "jour férié US : séance déjà traitée"
-            else:
-                mode, raison = "CONTROLE", raison or "séance cible déjà traitée"
-        elif len(manquees) > 1:
-            mode, raison = "RATTRAPAGE", f"{len(manquees) - 1} séance(s) manquée(s)"
-        else:
-            mode, raison = "OFFICIEL", raison or "séance cible non traitée"
+        mode, raison = "OFFICIEL", "séance cible non traitée"
     avant_cloture = est_seance(jour_ny) and m < heure_cloture(jour_ny) + dt.timedelta(minutes=marge_min)
     return {
         "maintenant_utc": m.isoformat(),
@@ -555,32 +539,6 @@ def fixing_a_date(fixings: dict, d: dt.date, ecart_max_jours: int = 5):
     return None, None
 
 
-def construire_serie_eur(clotures_usd: dict, fixings_usd_par_eur: dict) -> list:
-    """Série en EUR : valeur_EUR = clôture_USD ÷ (USD pour 1 EUR, fixing BCE du jour
-    ou dernier fixing antérieur si la BCE n'a pas publié)."""
-    out = []
-    for k in sorted(clotures_usd):
-        fx, dfx = fixing_a_date(fixings_usd_par_eur, lire_date(k))
-        if fx is None:
-            out.append({"date": k, "usd": clotures_usd[k], "fx": None, "eur": None, "fx_decale": None})
-            continue
-        out.append({"date": k, "usd": float(clotures_usd[k]), "fx": fx, "fx_date": dfx.isoformat(),
-                    "eur": float(clotures_usd[k]) / fx, "fx_decale": dfx.isoformat() != k})
-    return out
-
-
-def plus_haut(points: list, cle: str = "v"):
-    """(valeur max, date) — première occurrence du maximum."""
-    best = None
-    for p in points:
-        v = p.get(cle)
-        if v is None:
-            continue
-        if best is None or v > best[0] + 1e-12:
-            best = (v, p["date"])
-    return best
-
-
 def drawdown(valeur: float, hwm: float) -> float:
     return valeur / hwm - 1.0
 
@@ -603,14 +561,6 @@ def maj_plus_haut(hwm: dict | None, date_obs, valeur: float) -> dict:
     return dict(hwm)
 
 
-def plus_haut_glissant(points: list, date_ref, jours: int = 365, cle: str = "v"):
-    """Plus haut sur la fenêtre ]date_ref − jours ; date_ref] (52 semaines ≈ 365 jours)."""
-    dref = lire_date(date_ref)
-    debut = dref - dt.timedelta(days=jours)
-    fen = [p for p in points if debut < lire_date(p["date"]) <= dref and p.get(cle) is not None]
-    return plus_haut(fen, cle)
-
-
 def maj_fenetre_max(file: list | None, date_obs, valeur: float, jours: int = 365) -> list:
     """Plus haut glissant incrémental (file monotone décroissante) : on ne garde que
     les points qui peuvent encore devenir le maximum. Le maximum est file[0]."""
@@ -620,46 +570,6 @@ def maj_fenetre_max(file: list | None, date_obs, valeur: float, jours: int = 365
         f.pop()
     f.append({"date": d.isoformat(), "v": valeur})
     return f
-
-
-def maj_indice_twr(acc: dict | None, date_obs, fa: float, flux_externes: float = 0.0, garder: int = 260) -> dict:
-    """Accumulateur de performance pondérée par le temps, mis à jour à chaque séance :
-    I_t = I_{t−1} × (FA_t − F_t) / FA_{t−1}, où F_t = flux externes nets de la période
-    (versements > 0). Suit aussi le plus haut de l'indice et la perte maximale."""
-    d = lire_date(date_obs).isoformat()
-    if not acc or not acc.get("fa"):
-        return {"date": d, "fa": fa, "indice": 1.0, "pic": 1.0, "date_pic": d, "mdd": 0.0,
-                "debut_annee": {"annee": int(d[:4]), "indice": 1.0}, "rendements": [], "flux_cumules": 0.0}
-    if d <= acc["date"]:
-        return acc
-    a = dict(acc)
-    r = (fa - flux_externes) / acc["fa"] - 1
-    a["indice"] = acc["indice"] * (1 + r)
-    a["rendements"] = (list(acc.get("rendements", [])) + [round(r, 7)])[-garder:]
-    a["flux_cumules"] = acc.get("flux_cumules", 0.0) + flux_externes
-    if a["indice"] > acc["pic"]:
-        a["pic"], a["date_pic"] = a["indice"], d
-    a["mdd"] = min(acc["mdd"], a["indice"] / a["pic"] - 1)
-    if int(d[:4]) != acc["debut_annee"]["annee"]:
-        a["debut_annee"] = {"annee": int(d[:4]), "indice": acc["indice"]}
-    a["date"], a["fa"] = d, fa
-    return a
-
-
-def max_drawdown(points: list, cle: str = "v") -> dict:
-    """Perte maximale pic-creux sur une série d'indice (TWR), jamais sur une valeur brute."""
-    pic, dpic, mdd, res = None, None, 0.0, {"mdd": 0.0, "pic": None, "creux": None}
-    for p in points:
-        v = p.get(cle)
-        if v is None:
-            continue
-        if pic is None or v > pic:
-            pic, dpic = v, p["date"]
-        dd = v / pic - 1
-        if dd < mdd:
-            mdd = dd
-            res = {"mdd": mdd, "pic": dpic, "creux": p["date"]}
-    return res
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -685,11 +595,6 @@ def prix_seuil(quantite, poids_seuil, reste) -> float:
     """Cours (EUR) auquel la ligne atteint le poids seuil, le reste du patrimoine
     étant inchangé : q·P / (R + q·P) = w  ⇔  P = w·R / (q·(1 − w))."""
     return poids_seuil * reste / (quantite * (1 - poids_seuil))
-
-
-def prix_seuil_formule_v2(quantite, poids_seuil, denominateur) -> float:
-    """Approximation V2 « à dénominateur constant » : P = w·D / q (biaisée vers le bas)."""
-    return poids_seuil * denominateur / quantite
 
 
 def titres_a_vendre(valeur, cours, poids_cible, denominateur, produit_reste_dans_fa=True) -> int:
@@ -729,81 +634,8 @@ def decomposer_derive_poids(v0, r0, v1, r1) -> dict:
             "residu_v2": total - ((w(v1, r0) - w(v0, r0)) + (w(v0, r1) - w(v0, r0)))}
 
 
-def decomposer_reste(r0, r1, flux_externes) -> dict:
-    """Variation du reste = effet de marché + flux externes (versements, retraits,
-    virements depuis ou vers le compte courant, hors actifs financiers)."""
-    return {"variation": r1 - r0, "flux_externes": flux_externes, "effet_marche": r1 - r0 - flux_externes}
-
-
 # ════════════════════════════════════════════════════════════════════════════
-# 6. Performance
-# ════════════════════════════════════════════════════════════════════════════
-
-def rendement_dietz(v0, v1, flux) -> float:
-    """Dietz modifié. flux = [(fraction écoulée de la période ∈ [0,1], montant)]
-    (montant > 0 = versement entrant)."""
-    somme = sum(f for _, f in flux)
-    pond = sum((1 - t) * f for t, f in flux)
-    return (v1 - v0 - somme) / (v0 + pond)
-
-
-def twr(points) -> float:
-    """Rendement pondéré par le temps. points = [(date, valeur_avant_flux, flux_apres_valorisation)].
-    TWR = Π V_k / (V_{k−1} + F_{k−1}) − 1."""
-    if len(points) < 2:
-        raise ValueError("au moins deux valorisations")
-    prod = 1.0
-    for (_, v_prec, f_prec), (_, v, _) in zip(points, points[1:]):
-        prod *= v / (v_prec + f_prec)
-    return prod - 1.0
-
-
-def xirr(flux_dates, tol=1e-10) -> float:
-    """TRI (rendement pondéré par les capitaux). flux_dates = [(date, montant)] vus
-    de l'investisseur : versements < 0, valeur finale > 0. Bissection déterministe."""
-    pts = [(lire_date(d), m) for d, m in flux_dates]
-    t0 = min(d for d, _ in pts)
-
-    def van(r):
-        return sum(m / (1 + r) ** ((d - t0).days / 365.0) for d, m in pts)
-    bas, haut = -0.99, 10.0
-    vb, vh = van(bas), van(haut)
-    if vb * vh > 0:
-        raise ValueError("TRI non encadré")
-    for _ in range(300):
-        mil = (bas + haut) / 2
-        vm = van(mil)
-        if abs(vm) < tol:
-            return mil
-        if vb * vm < 0:
-            haut, vh = mil, vm
-        else:
-            bas, vb = mil, vm
-    return (bas + haut) / 2
-
-
-def annualiser(rendement, jours) -> float | None:
-    """Annualisation refusée sous un an : un rendement court annualisé trompe."""
-    if jours < 365:
-        return None
-    return (1 + rendement) ** (365.25 / jours) - 1
-
-
-def decomposer_variation_patrimoine(p0, p1, flux_nets) -> dict:
-    """Δ patrimoine = flux nets externes + gain financier."""
-    return {"variation": p1 - p0, "flux_nets": flux_nets, "gain_financier": p1 - p0 - flux_nets}
-
-
-def contributions(lignes0: dict, lignes1: dict, flux: dict | None = None) -> dict:
-    """Contribution de chaque ligne à la performance d'une période sans arbitrage :
-    c_i = (V_i1 − V_i0 − F_i) / V_total0."""
-    flux = flux or {}
-    tot0 = sum(lignes0.values())
-    return {k: (lignes1.get(k, 0.0) - v0 - flux.get(k, 0.0)) / tot0 for k, v0 in lignes0.items()}
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# 7. Transparence des fonds et concentration
+# 6. Transparence des fonds et concentration
 # ════════════════════════════════════════════════════════════════════════════
 
 def expositions_emetteurs(lignes: list, expos_fonds: dict) -> dict:
@@ -892,51 +724,8 @@ def top_n(montants: dict, n: int, denominateur: float) -> dict:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 8. Risque
+# 7. Risque
 # ════════════════════════════════════════════════════════════════════════════
-
-def rendements_simples(valeurs: list) -> list:
-    return [b / a - 1 for a, b in zip(valeurs, valeurs[1:])]
-
-
-def rendements_log(valeurs: list) -> list:
-    return [math.log(b / a) for a, b in zip(valeurs, valeurs[1:])]
-
-
-def volatilite_annualisee(rendements: list, periodes_par_an: int = 252, minimum: int = 60) -> dict:
-    """Écart-type d'échantillon × √(périodes par an). Refusée sous `minimum` observations."""
-    n = len(rendements)
-    if n < minimum:
-        return {"volatilite": None, "n": n, "motif": f"{n} observations < {minimum} requises"}
-    return {"volatilite": statistics.stdev(rendements) * math.sqrt(periodes_par_an), "n": n}
-
-
-def correlation(x: list, y: list) -> float:
-    if len(x) != len(y) or len(x) < 3:
-        raise ValueError("séries de même longueur ≥ 3 requises")
-    mx, my = statistics.fmean(x), statistics.fmean(y)
-    sxy = sum((a - mx) * (b - my) for a, b in zip(x, y))
-    sx = math.sqrt(sum((a - mx) ** 2 for a in x))
-    sy = math.sqrt(sum((b - my) ** 2 for b in y))
-    return sxy / (sx * sy)
-
-
-def intervalle_fisher(rho: float, n: int, z: float = 1.96) -> tuple:
-    """Intervalle de confiance d'une corrélation (transformation de Fisher)."""
-    if n <= 3:
-        raise ValueError("n > 3 requis")
-    zr = math.atanh(rho)
-    se = 1 / math.sqrt(n - 3)
-    return (math.tanh(zr - z * se), math.tanh(zr + z * se))
-
-
-def sensibilite_change(lignes: list, expos_fonds: dict, choc_devise: dict) -> dict:
-    """Impact d'une variation des devises contre l'euro (choc > 0 : la devise
-    s'apprécie). Actifs en devise non couverts uniquement."""
-    rep = repartition(lignes, expos_fonds, "devises", actions_seulement=False)
-    impact = {k: rep.get(k, 0.0) * c for k, c in choc_devise.items()}
-    return {"exposition": rep, "impact": impact, "total": sum(impact.values())}
-
 
 def liquidites_mobilisables(ldds, compte_courant, matelas_cible, reserve_fiscale,
                             besoins_court_terme=0.0, inclure_compte_courant=False) -> dict:
@@ -948,7 +737,7 @@ def liquidites_mobilisables(ldds, compte_courant, matelas_cible, reserve_fiscale
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 9. Scénarios de stress et simulations
+# 8. Scénarios de stress et simulations
 # ════════════════════════════════════════════════════════════════════════════
 
 def _bornes(x, defaut=0.0):
@@ -1024,13 +813,6 @@ def stress(lignes: list, scenario: dict, hyp: dict, denominateur: float) -> dict
             "fourchette": abs(tot_hi - tot_lo) > 0.005}
 
 
-def regles_eligibles_sous_choc(dd_actuel: float, choc: float, tranches: list) -> list:
-    """Tranches dont le seuil serait atteint si le marché baissait encore de `choc` :
-    DD_nouveau = (1 + DD_actuel)(1 + choc) − 1."""
-    dd_n = (1 + dd_actuel) * (1 + choc) - 1
-    return [t for t in tranches if dd_n <= t["seuil"] + 1e-12], dd_n
-
-
 def appliquer_operation(lignes: list, operation: dict) -> list:
     """Simule un arbitrage : retire `montant` de la ligne source, l'ajoute à la cible
     (créée si besoin, avec les caractéristiques fournies)."""
@@ -1070,40 +852,8 @@ def simuler_decision(lignes, operation, hyp, scenario_ref, denominateur) -> dict
                       for k in avant}}
 
 
-def monte_carlo(valeur_initiale, part_risquee, mu_annuel, sigma_annuel, mois=12, n=10000,
-                nu=4, graine=20261123, rendement_sans_risque=0.0) -> dict:
-    """Simulation probabiliste EXPÉRIMENTALE (loi de Student, ν = 4, mensuelle).
-    Ce n'est pas une prévision : la distribution dépend entièrement des hypothèses."""
-    rng = random.Random(graine)
-    mu_m = mu_annuel / 12
-    sig_m = sigma_annuel / math.sqrt(12)
-    echelle = math.sqrt((nu - 2) / nu)
-    finals, dd_sup20 = [], 0
-    for _ in range(n):
-        v, pic, pire = valeur_initiale, valeur_initiale, 0.0
-        for _ in range(mois):
-            z = rng.gauss(0, 1)
-            chi2 = sum(rng.gauss(0, 1) ** 2 for _ in range(nu))
-            t = z / math.sqrt(chi2 / nu)
-            r = part_risquee * (mu_m + sig_m * echelle * t) + (1 - part_risquee) * rendement_sans_risque / 12
-            v *= max(1 + r, 0.0)
-            pic = max(pic, v)
-            pire = min(pire, v / pic - 1)
-        finals.append(v)
-        if pire <= -0.20:
-            dd_sup20 += 1
-    finals.sort()
-
-    def q(p):
-        return finals[min(n - 1, int(p * n))]
-    return {"avertissement": "simulation, pas une prévision", "n": n, "graine": graine,
-            "p05": q(0.05), "p50": q(0.50), "p95": q(0.95),
-            "proba_baisse_max_20pct": dd_sup20 / n,
-            "hypotheses": {"mu": mu_annuel, "sigma": sigma_annuel, "nu": nu, "part_risquee": part_risquee}}
-
-
 # ════════════════════════════════════════════════════════════════════════════
-# 10. Fiscalité (règles 2026 vérifiées le 23/11/2026, à revérifier chaque année)
+# 9. Fiscalité (règles 2026 vérifiées le 23/11/2026, à revérifier chaque année)
 # ════════════════════════════════════════════════════════════════════════════
 
 TAUX_DEFAUT = {"pfu_ir": 0.128, "ps": 0.186, "ps_assurance_vie": 0.172, "csg_deductible": 0.068,
@@ -1156,12 +906,6 @@ def impot_bareme_approx(base, tmi, taux=TAUX_DEFAUT) -> dict:
             "hypothese": "pas de changement de tranche ; option globale ; à confirmer au simulateur officiel"}
 
 
-def comparer_pfu_bareme(base, tmi, taux=TAUX_DEFAUT) -> dict:
-    p, b = impot_pfu(base, taux), impot_bareme_approx(base, tmi, taux)
-    return {"pfu": p["total"], "bareme": b["total_net"], "ecart": b["total_net"] - p["total"],
-            "plus_favorable": "barème" if b["total_net"] < p["total"] else "PFU"}
-
-
 def economie_recolte_moins_value(moins_value_latente, base_avant, taux_global) -> dict:
     """Économie d'impôt si une moins-value latente est réalisée avant le 31/12."""
     mv = abs(min(moins_value_latente, 0.0))
@@ -1170,21 +914,20 @@ def economie_recolte_moins_value(moins_value_latente, base_avant, taux_global) -
             "economie": utilisee * taux_global}
 
 
-def fiscalite_retrait_pea(retrait, valeur_pea, versements_cumules, taux=TAUX_DEFAUT) -> dict:
-    """Retrait partiel d'un PEA de plus de 5 ans : prélèvements sociaux sur la
-    fraction de gain contenue dans le retrait (taux 2026 : 18,6 %)."""
-    gain_total = max(valeur_pea - versements_cumules, 0.0)
-    part_gain = retrait * gain_total / valeur_pea if valeur_pea else 0.0
-    return {"part_gain": part_gain, "ps": part_gain * taux["ps"]}
-
-
 # ════════════════════════════════════════════════════════════════════════════
-# 11. Notifications transactionnelles (boîte d'envoi)
+# 10. Notifications
 # ════════════════════════════════════════════════════════════════════════════
-# Cycle : EN_ATTENTE (persisté avant envoi) → ENVOYE (outil confirmé) → ACQUITTE
-# (case cochée par l'utilisateur) → ARCHIVE ; ECHEC → nouvel essai ; ABANDONNE.
+# Chaque événement porte un booléen `envoye` : vrai quand il ne reste rien à envoyer.
+# - événement non notifié : vrai dès la création ;
+# - production : faux à la création, vrai dès qu'executer le remet à l'agent dans
+#   `a_envoyer` (un seul envoi ; un échec se retente dans la même exécution) ;
+# - rodage : vrai dès la création, avec `rodage` = vrai. La V2 étant officielle, rien
+#   d'accumulé pendant le rodage n'est envoyé au passage en production.
+# Un événement resté en attente (état antérieur à rc5) n'est proposé qu'une fois, et
+# seulement s'il a au plus FENETRE_ENVOI_JOURS jours : pas de rattrapage massif.
 
-MAX_TENTATIVES = 3
+FENETRE_ENVOI_JOURS = 5
+RETENTION_EVENEMENTS_JOURS = 30
 
 
 def cle_evenement(regle, type_evt, seance, detail="") -> str:
@@ -1193,72 +936,40 @@ def cle_evenement(regle, type_evt, seance, detail="") -> str:
 
 
 def ajouter_evenement(etat: dict, evt: dict) -> tuple:
-    """Idempotent : un même identifiant n'est jamais créé deux fois."""
+    """Idempotent : un même identifiant n'est jamais créé deux fois. Le dédoublonnage
+    ne lit que `evenements` ; l'identifiant contient la séance, toujours la séance
+    cible du run, donc jamais une séance sortie de la rétention."""
     boite = etat.setdefault("evenements", [])
     for e in boite:
         if e["id"] == evt["id"]:
             return e, False
     e = dict(evt)
-    e.setdefault("statut", "EN_ATTENTE")
-    e.setdefault("tentatives", 0)
-    e.setdefault("canaux", {})
+    e.setdefault("envoye", not e.get("notifier"))
     boite.append(e)
     return e, True
 
 
-def evenements_a_envoyer(etat: dict) -> list:
-    return [e for e in etat.get("evenements", [])
-            if e.get("notifier") and e["statut"] in ("EN_ATTENTE", "ECHEC") and e["tentatives"] < MAX_TENTATIVES]
-
-
-def confirmer_envoi(etat: dict, evt_id: str, canal: str, succes: bool, instant: str, detail="") -> dict:
-    e = next((x for x in etat.get("evenements", []) if x["id"] == evt_id), None)
-    if e is None:
-        raise KeyError(evt_id)
-    e["canaux"][canal] = {"succes": bool(succes), "instant": instant, "detail": detail}
-    if canal == "message":
-        e["tentatives"] += 1
-    if any(c.get("succes") for c in e["canaux"].values()):
-        if e["statut"] in ("EN_ATTENTE", "ECHEC"):
-            e["statut"] = "ENVOYE"
-            e["envoye_le"] = instant
-    elif e["tentatives"] >= MAX_TENTATIVES:
-        e["statut"] = "ABANDONNE"
-    else:
-        e["statut"] = "ECHEC"
-    return e
-
-
-def acquitter(etat: dict, ids: list, instant: str) -> int:
-    n = 0
+def prendre_a_envoyer(etat: dict, seance) -> list:
+    """Événements à notifier, marqués envoyés au moment où ils sont remis à l'agent."""
+    j = lire_date(seance)
+    out = []
     for e in etat.get("evenements", []):
-        if e["id"] in ids and e["statut"] == "ENVOYE":
-            e["statut"], e["acquitte_le"] = "ACQUITTE", instant
-            n += 1
-    return n
+        if e.get("notifier") and not e.get("envoye") and (j - lire_date(e.get("seance") or j)).days <= FENETRE_ENVOI_JOURS:
+            e["envoye"] = True
+            out.append(dict(e))
+    return out
 
 
-def archiver(etat: dict, aujourd_hui, jours=30) -> int:
+def purger_evenements(etat: dict, aujourd_hui, jours=RETENTION_EVENEMENTS_JOURS) -> int:
+    """Retire les événements de plus de `jours` jours (sans archive)."""
     j = lire_date(aujourd_hui)
-    garde, arch = [], etat.setdefault("archives_evenements", [])
-    for e in etat.get("evenements", []):
-        age = (j - lire_date(e.get("seance") or j)).days
-        if e["statut"] in ("ACQUITTE", "ABANDONNE") or (e["statut"] == "ENVOYE" and age > jours) or (
-                not e.get("notifier") and age > jours):
-            e2 = dict(e)
-            e2["statut_final"] = e["statut"]
-            e2["statut"] = "ARCHIVE"
-            arch.append({k: e2[k] for k in ("id", "regle", "type", "seance", "statut_final")})
-        else:
-            garde.append(e)
-    n = len(etat.get("evenements", [])) - len(garde)
-    etat["evenements"] = garde
-    etat["archives_evenements"] = arch[-200:]
-    return n
+    avant = etat.get("evenements", [])
+    etat["evenements"] = [e for e in avant if (j - lire_date(e.get("seance") or j)).days <= jours]
+    return len(avant) - len(etat["evenements"])
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 12. Moteur de règles (machine à états)
+# 11. Moteur de règles (machine à états)
 # ════════════════════════════════════════════════════════════════════════════
 # États : ARMEE, TOUCHEE_GELEE, ELIGIBLE, DECLENCHEE, CONSOMMEE, EN_ATTENTE,
 #         EXPIREE, OBSERVATION, SUSPENDUE. « Non évaluée » n'est pas un état :
@@ -1759,7 +1470,7 @@ def evaluer_regles(params_regles: dict, etats: dict, ctx: dict) -> dict:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 13. Régime de marché
+# 12. Régime de marché
 # ════════════════════════════════════════════════════════════════════════════
 
 def rupture_regime(courant: dict, precedent: dict | None, reference: dict | None, seuils: dict) -> dict:
@@ -1787,19 +1498,19 @@ def rupture_regime(courant: dict, precedent: dict | None, reference: dict | None
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 14. État : structure, intégrité, sauvegardes, migration
+# 13. État : structure, intégrité, sauvegardes, migration
 # ════════════════════════════════════════════════════════════════════════════
 
 CLES_ETAT = ["schema", "version_schema", "run_seq", "derniere_seance_officielle", "marche",
              "regime", "patrimoine", "regles", "evenements", "anomalies", "compteurs", "journal_runs"]
+JOURNAL_RUNS_MAX = 5
 
 
 def etat_vide() -> dict:
     e = {"schema": SCHEMA_ETAT, "version_schema": VERSION_SCHEMA_ETAT, "run_seq": 0,
-         "derniere_seance_officielle": None, "verrou": None, "marche": {}, "regime": {},
-         "patrimoine": {}, "regles": {}, "evenements": [], "archives_evenements": [],
-         "anomalies": [], "compteurs": {"manquant": {}}, "flux": [], "fiscalite": {},
-         "journal_runs": []}
+         "derniere_seance_officielle": None, "marche": {}, "regime": {},
+         "patrimoine": {}, "regles": {}, "evenements": [],
+         "anomalies": [], "compteurs": {"manquant": {}}, "journal_runs": []}
     e["empreinte"] = empreinte(e)
     return e
 
@@ -1823,17 +1534,43 @@ def verifier_etat(etat: dict) -> dict:
     if "empreinte" in etat and etat["empreinte"] != empreinte(etat):
         erreurs.append("empreinte invalide : état modifié ou mal recopié")
     for e in etat.get("evenements", []):
-        if e.get("statut") not in ("EN_ATTENTE", "ENVOYE", "ECHEC", "ACQUITTE", "ABANDONNE"):
-            erreurs.append(f"événement {e.get('id')} : statut invalide")
+        if not isinstance(e.get("envoye"), bool) and e.get("statut") not in STATUTS_RC4:
+            erreurs.append(f"événement {e.get('id')} : ni booléen envoye ni statut rc4 connu")
     return {"ok": not erreurs, "erreurs": erreurs}
 
 
-def rotation_sauvegardes(sauvegardes: list, etat_precedent: dict, n: int = 3) -> list:
-    return ([copy.deepcopy(etat_precedent)] + list(sauvegardes or []))[:n]
+# États antérieurs à rc5 : clés abandonnées et statuts d'événement (RODAGE compris,
+# que rc4 écrivait sans le reconnaître ensuite).
+CLES_RETIREES = ("performance", "archives_evenements", "flux", "fiscalite", "verrou")
+STATUTS_RC4 = {"EN_ATTENTE", "ENVOYE", "ECHEC", "ACQUITTE", "ABANDONNE", "RODAGE"}
+STATUTS_RC4_TRAITES = {"ENVOYE", "ACQUITTE", "ABANDONNE", "RODAGE"}
+
+
+def normaliser_etat(etat: dict) -> tuple:
+    """Met au format courant un état valide, sans le rendre invalide : retire les clés
+    abandonnées, borne journal_runs, remplace le statut de chaque événement par `envoye`
+    (ENVOYE, ACQUITTE, ABANDONNE, RODAGE → vrai ; EN_ATTENTE, ECHEC → faux s'il est
+    notifié), puis rescelle. Renvoie (état, modifié). Sans effet sur un état déjà au format."""
+    e = copy.deepcopy(etat)
+    for k in CLES_RETIREES:
+        e.pop(k, None)
+    e["journal_runs"] = list(e.get("journal_runs") or [])[-JOURNAL_RUNS_MAX:]
+    for ev in e.get("evenements", []):
+        statut = ev.pop("statut", None)
+        for k in ("tentatives", "canaux", "envoye_le", "acquitte_le"):
+            ev.pop(k, None)
+        if not isinstance(ev.get("envoye"), bool):
+            ev["envoye"] = statut in STATUTS_RC4_TRAITES or not ev.get("notifier")
+        if statut == "RODAGE":
+            ev["rodage"] = True
+    e["version_schema"] = VERSION_SCHEMA_ETAT
+    sceller(e)
+    return e, e["empreinte"] != etat.get("empreinte")
 
 
 def restaurer(etat_courant, sauvegardes: list) -> tuple:
-    """Premier état valide : courant, puis sauvegardes N−1, N−2… ; sinon état vide."""
+    """Premier état valide : courant, puis sauvegarde N−1 ; sinon état vide. Une seule
+    sauvegarde est écrite ; une liste plus longue (état antérieur à rc5) est lue en entier."""
     for i, e in enumerate([etat_courant] + list(sauvegardes or [])):
         if e is not None and verifier_etat(e)["ok"]:
             return e, ("courant" if i == 0 else f"sauvegarde N−{i}")
@@ -1866,14 +1603,13 @@ def migrer_v2(x: dict) -> dict:
                       for i, t in enumerate(x.get("anomalies", []))]
     for ev in x.get("evenements_envoyes", []):
         ev = dict(ev, id=cle_evenement(ev["regle"], ev["type"], ev["seance"], ev.get("detail", "")))
-        ajouter_evenement(e, dict(ev, statut="ENVOYE", tentatives=1, notifier=True,
-                                  canaux={"message": {"succes": True, "instant": ev.get("instant"), "detail": "repris de la V2 (non vérifiable)"}}))
+        ajouter_evenement(e, dict(ev, notifier=True, envoye=True))      # envoyé par la V2
     e["journal_runs"].append({"run_id": "migration-v2", "instant": x.get("lu_le"), "mode": "MIGRATION"})
     return sceller(e)
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 15. Pipeline d'exécution
+# 14. Pipeline d'exécution
 # ════════════════════════════════════════════════════════════════════════════
 
 def _alias(nom, type_compte, params):
@@ -1996,15 +1732,6 @@ def controler_finary(fin: dict, etat_prec: dict, params: dict, maintenant: dt.da
         an.append({"code": "SAUT_DENOMINATEUR", "gravite": "HAUTE",
                    "texte": f"actifs financiers {fmt_eur(fa0)} → {fmt_eur(fa1)} ({'+' if fa1 >= fa0 else ''}{fmt_pct(fa1 / fa0 - 1)}) : flux ou erreur de synchro ?"})
     return an
-
-
-def _obs_valide(collecte, cle, seance, nature, precedent=None, anteriorite=0, exigences=None):
-    return valider_observations(collecte.get("observations", []), cle, seance, nature, precedent, anteriorite, exigences)
-
-
-def _derniere_cloture(etat, cle):
-    pts = ((etat.get("marche") or {}).get(cle) or {}).get("clotures") or []
-    return pts[-1] if pts else None
 
 
 def _valeur_cloture(x):
@@ -2673,8 +2400,9 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
     run = collecte["run"]
     maintenant = lire_instant(run["maintenant"])
     etat0, origine = restaurer(copy.deepcopy(etat_prec) if etat_prec else None, sauvegardes or [])
+    etat0, etat_normalise = normaliser_etat(etat0)       # état antérieur à rc5 : mis au format, rescellé
     sans_etat = origine.startswith("état vide")
-    mode = determiner_mode(maintenant, etat0.get("derniere_seance_officielle"), etat0.get("verrou"), run.get("run_id"))
+    mode = determiner_mode(maintenant, etat0.get("derniere_seance_officielle"))
     seance = mode["seance_cible"]
     etat = copy.deepcopy(etat0)
     fin = normaliser_finary(collecte.get("finary", {}), params)
@@ -2762,11 +2490,12 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
             e["sans_etat"] = True
     crees = []
     rodage = bool(run.get("rodage"))      # rodage parallèle : rien n'est envoyé, la V2 reste officielle
+    a_envoyer = []
     if ecrire:
-        if collecte.get("acquittements"):
-            acquitter(etat, collecte["acquittements"], maintenant.isoformat())
         for e in nouveaux:
-            ev, cree = ajouter_evenement(etat, dict(e, statut="RODAGE") if rodage and e.get("notifier") else e)
+            if rodage:
+                e = dict(e, envoye=True, rodage=True)        # réputé traité par la V2 (section 10)
+            ev, cree = ajouter_evenement(etat, e)
             if cree:
                 crees.append(ev["id"])
         # Mise à jour de l'état des règles
@@ -2818,18 +2547,13 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
             prec = anciennes.get(k)
             nouvelles.append(dict(a, ouverte_le=(prec or {}).get("ouverte_le", seance)))
         etat["anomalies"] = nouvelles
-        # Accumulateur de performance (flux déclarés par l'utilisateur ; sinon aucun flux supposé, signalé)
-        if fin.get("fa_total") and mode["mode"] in ("OFFICIEL", "RATTRAPAGE"):
-            flux = sum(float(f["montant"]) for f in collecte.get("flux", []) if f.get("externe", True))
-            etat["performance"] = maj_indice_twr(etat0.get("performance"), seance, fin["fa_total"], flux)
-            if not collecte.get("flux_confirmes", False):
-                etat["performance"]["avertissement"] = "flux externes non confirmés : performance provisoire"
-        etat["verrou"] = None
         etat.setdefault("journal_runs", []).append({"run_id": run.get("run_id"), "instant": maintenant.isoformat(),
                                                     "mode": mode["mode"], "seance": seance,
                                                     "evenements_crees": crees, "version_moteur": VERSION})
-        etat["journal_runs"] = etat["journal_runs"][-60:]
-        archiver(etat, seance)
+        etat["journal_runs"] = etat["journal_runs"][-JOURNAL_RUNS_MAX:]
+        purger_evenements(etat, seance)
+        if not rodage:
+            a_envoyer = prendre_a_envoyer(etat, seance)    # marqués envoyés avant le scellement
         sceller(etat)
     verifs = [v for r in resultats.values() for v in r.get("verifications", [])]
     for cle in params.get("donnees_critiques", []):
@@ -2849,7 +2573,6 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
     complet = None
     if fin and (mode["hebdomadaire"] or run.get("forcer_hebdomadaire")):
         complet = diagnostic_complet(revaloriser(fin, mesures), params, etat, mesures)
-    a_envoyer = [] if rodage else [e for e in evenements_a_envoyer(etat if ecrire else etat0) if e["id"] in crees or ecrire]
     aurait_notifie = [e for e in (etat if ecrire else etat0).get("evenements", [])
                       if rodage and e["id"] in crees and e.get("notifier")]
     return {"version_moteur": VERSION, "mode": mode, "origine_etat": origine, "sans_etat": sans_etat,
@@ -2858,12 +2581,12 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
             "seances_integrees": seances_integrees, "seance_non_traitee": seance_vide,
             "anomalies": anomalies, "verifications_requises": verifs, "diagnostic": diag, "fiscalite_annee": fiscalite,
             "evenements_crees": crees, "a_envoyer": a_envoyer, "rodage": rodage, "rodage_aurait_notifie": aurait_notifie,
-            "etat": etat if ecrire else etat0, "etat_modifie": ecrire,
-            "sauvegardes": rotation_sauvegardes(sauvegardes or [], etat0) if ecrire and not sans_etat else (sauvegardes or [])}
+            "etat": etat if ecrire else etat0, "etat_modifie": ecrire or etat_normalise, "etat_normalise": etat_normalise,
+            "sauvegardes": [etat0] if ecrire and not sans_etat else (sauvegardes or [])[:1]}
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 16. Rapports (brouillons chiffrés ; l'agent remplace les marqueurs [[AGENT: …]])
+# 15. Rapports (brouillons chiffrés ; l'agent remplace les marqueurs [[AGENT: …]])
 # ════════════════════════════════════════════════════════════════════════════
 
 def ligne_etat_regle(rid, p, r, mesures=None):
@@ -3017,7 +2740,7 @@ def marqueurs_restants(texte: str) -> list:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 17. Auto-test et ligne de commande
+# 16. Auto-test et ligne de commande
 # ════════════════════════════════════════════════════════════════════════════
 
 def selftest() -> dict:
@@ -3034,7 +2757,6 @@ def selftest() -> dict:
     ok.append(("titres à vendre", titres_a_vendre(4400, 100, 0.04, 100000) == 4))
     ok.append(("file max glissante", maj_fenetre_max([{"date": "2026-01-02", "v": 5}], "2026-01-03", 7)[0]["v"] == 7))
     ok.append(("empreinte canonique", empreinte({"b": 1, "a": [1, 2]}) == empreinte(json.loads('{"a":[1,2],"b":1}'))))
-    ok.append(("TWR", abs(twr([("a", 100000, 0), ("b", 105000, 10000), ("c", 120000, 0)]) - 0.0956522) < 1e-6))
     ok.append(("PFU 31,4 %", abs(impot_pfu(1000)["total"] - 314.0) < 1e-9))
     return {"ok": all(x for _, x in ok), "controles": ok, "version": VERSION}
 
@@ -3101,17 +2823,6 @@ def main(argv=None):
     a.add_argument("--sauvegardes")
     a.add_argument("--collecte", required=True)
     a.add_argument("--sortie", required=True)
-    a = sp.add_parser("confirmer")
-    a.add_argument("--etat", required=True)
-    a.add_argument("--evt", required=True)
-    a.add_argument("--canal", required=True, choices=["message", "push"])
-    a.add_argument("--succes", required=True, choices=["oui", "non"])
-    a.add_argument("--instant", required=True)
-    a.add_argument("--detail", default="")
-    a = sp.add_parser("acquitter")
-    a.add_argument("--etat", required=True)
-    a.add_argument("--ids", required=True)
-    a.add_argument("--instant", required=True)
     a = sp.add_parser("verifier-etat")
     a.add_argument("--etat", required=True)
     a = sp.add_parser("migrer-v2")
@@ -3171,20 +2882,6 @@ def main(argv=None):
                           "evenements_crees": res["evenements_crees"],
                           "verifications_requises": len(res["verifications_requises"]),
                           "empreinte_etat": res["etat"].get("empreinte")}, ensure_ascii=False))
-        return 0
-    if x.cmd == "confirmer":
-        e = _lire(x.etat)
-        ev = confirmer_envoi(e, x.evt, x.canal, x.succes == "oui", x.instant, x.detail)
-        sceller(e)
-        _ecrire_journal(x.etat, e)
-        print(json.dumps({"evt": ev["id"], "statut": ev["statut"], "empreinte_etat": e["empreinte"]}, ensure_ascii=False))
-        return 0
-    if x.cmd == "acquitter":
-        e = _lire(x.etat)
-        n = acquitter(e, [i.strip() for i in x.ids.split(",") if i.strip()], x.instant)
-        sceller(e)
-        _ecrire_journal(x.etat, e)
-        print(json.dumps({"acquittes": n, "empreinte_etat": e["empreinte"]}))
         return 0
     if x.cmd == "verifier-etat":
         r = verifier_etat(_lire(x.etat))

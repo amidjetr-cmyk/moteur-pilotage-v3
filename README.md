@@ -18,8 +18,10 @@ python3 -I moteur_v3.py controle-bloc --fichier sortie/etat.json --h <h>  # cont
 
 - Bibliothèque standard Python 3.10+ seulement ; aucun accès réseau.
 - Toujours épingler un **commit** (jamais une branche) et vérifier l'empreinte SHA-256 avant exécution.
-- Commandes : `selftest`, `version`, `calendrier`, `executer`, `confirmer`, `acquitter`, `verifier-etat`, `migrer-v2`, `empreinte-params`, `verifier-rapport`, `contenu-bloc`, `controle-bloc`.
+- Commandes : `selftest`, `version`, `calendrier`, `executer`, `verifier-etat`, `migrer-v2`, `empreinte-params`, `verifier-rapport`, `contenu-bloc`, `controle-bloc`.
 - L'état est écrit en ASCII pur et scellé par une empreinte SHA-256 de son contenu : une recopie fautive est détectée à la lecture suivante.
+- Notifications : chaque événement porte un booléen `envoye`. `executer` le passe à vrai en remettant l'événement dans `a_envoyer` (un seul envoi ; un échec se retente dans la même exécution). En rodage, il est vrai dès la création : rien n'est rattrapé au passage en production.
+- Une seule sauvegarde (N−1). Un état antérieur à rc5 est converti au chargement, sans être invalidé.
 - `executer` refuse des paramètres dont l'empreinte diffère de celle annoncée par le prompt.
 
 ## Ce qu'il ne faut pas publier
