@@ -5257,13 +5257,16 @@ class TestCommandesPhase3(_AideCommandes, unittest.TestCase):
     def test_resoumission_identique_n_ecrit_rien(self):
         code, out = self.enregistrer()
         self.assertEqual(code, 0, out)
-        avant = lire(self.etat, "ascii")
+        sauvegardes = os.path.join(self.sortie, "sauvegardes_poche.json")
+        avant, avant_sauvegardes = lire(self.etat, "ascii"), lire(sauvegardes, "ascii")
         os.remove(os.path.join(self.sortie, "dossier.md"))
         code, out = self.enregistrer()
         self.assertEqual(code, 0, out)
         r = json.loads(out)
         self.assertEqual((r["issue"], r["enregistree"], r["etat_modifie"]), ("ENREGISTREE", True, False))
         self.assertEqual(lire(self.etat, "ascii"), avant)
+        self.assertEqual(lire(sauvegardes, "ascii"), avant_sauvegardes)                      # ni l'état ni la sauvegarde ne sont réécrits
+        self.assertTrue(os.path.exists(os.path.join(self.sortie, "dossier.md")))              # le dossier, lui, est toujours recomposé
 
     def test_dossier_refuse_est_journalise(self):
         ko = self.ecrire("ko.json", dossier_de(proposition(these="a [F9]")))
@@ -5501,6 +5504,282 @@ class TestRobustesse(unittest.TestCase):
             json.dumps(po.scan(PARAMS, etat, col), sort_keys=True)
             json.dumps(po.verifier_faits(PARAMS, col), sort_keys=True)
             po.rapport(PARAMS, po.evaluer(PARAMS, po.etat_vide(PARAMS), col))
+
+
+# ───────────────────── Compléments issus du test de mutation de la phase 3 ─────────────────────
+
+class TestComplementsLiens(unittest.TestCase):
+    @staticmethod
+    def hote(longueur):
+        """Nom de domaine valide de `longueur` caractères exactement (deux étiquettes puis « .invalid »)."""
+        reste = longueur - len(".invalid") - 1
+        h = "a" * (reste // 2) + "." + "b" * (reste - reste // 2) + ".invalid"
+        assert len(h) == longueur and all(len(x) <= 63 for x in h.split(".")), longueur
+        return h
+
+    def test_longueur_de_l_hote(self):
+        self.assertEqual(po.controle_lien(f"https://{self.hote(100)}/x"), (None, ""))
+        self.assertEqual(po.controle_lien(f"https://{self.hote(101)}/x")[0], "FAIT_URL_INVALIDE")
+
+    def test_adresse_ip_refusee_quelle_que_soit_sa_forme(self):
+        for ip in ("192.168.0.10", "10.20.30.40", "255.255.255.255", "1.2.3.45"):
+            self.assertEqual(po.controle_lien(f"https://{ip}/a")[0], "FAIT_URL_INVALIDE", ip)
+
+
+class TestComplementsDossier(unittest.TestCase):
+    @staticmethod
+    def dossier_a_huit_faits():
+        faits = [fait_these(f"F{i}", url=f"https://exemple.invalid/p{i}") for i in range(1, 9)]
+        these = "cassure d'une tendance haussière " + " ".join(f"[F{i}]" for i in range(1, 9))
+        return dossier_de(prop_f1(these=these), faits)
+
+    def test_sources_deduites_cinq_au_plus_dans_l_ordre_des_citations(self):
+        c = po.controle_dossier(self.dossier_a_huit_faits(), CTX, PARAMS)
+        self.assertEqual(c["erreurs"], [])
+        self.assertEqual(c["proposition"]["sources"],
+                         [f"Communiqué de presse (synthétique) — https://exemple.invalid/p{i}" for i in range(1, 6)])
+
+    def test_une_citation_a_trois_chiffres_n_en_est_pas_une(self):
+        d = dossier_de(prop_f1(contre_these="résultats décevants [F100]"), [fait_these()])
+        self.assertEqual(codes_de(traiter(d)), [])
+        d = dossier_de(prop_f1(), [fait_these("F100")])
+        self.assertIn("FAIT_FORMAT", codes_de(traiter(d)))
+
+    def test_dix_relectures_sont_admises_et_dix_sept_ne_le_sont_pas(self):
+        col = collecte(faits={**FAITS, "A": faits_resultats(mouvements=[0.01, -0.02, 0.03])})
+        ctx = po.contexte_depuis_collecte(col, PARAMS)
+        d = self.dossier_a_huit_faits()
+        base = traiter(d, collecte_=col)
+        self.assertEqual((base["issue"], base["erreurs"]), ("A_COMPLETER", []))
+        cp = contre_passe_de(d, empreinte=base["empreinte_dossier"], ctx=ctx)
+        self.assertEqual(len(cp["verifications"]), 10)
+        r = traiter(d, cp, collecte_=col, exiger=True)
+        self.assertEqual((r["issue"], r["erreurs"]), ("ENREGISTRABLE", []))
+        seize = modifie(cp, lambda c: c["verifications"].extend(copy.deepcopy(c["verifications"][:1]) * 6))
+        self.assertEqual(len(seize["verifications"]), 16)
+        r = traiter(d, seize, collecte_=col, exiger=True)
+        self.assertEqual(set(codes_de(r, "CONTRE_PASSE")), {"VERIFICATION_DOUBLON"})
+        dix_sept = modifie(seize, lambda c: c["verifications"].append(copy.deepcopy(c["verifications"][0])))
+        r = traiter(d, dix_sept, collecte_=col, exiger=True)
+        self.assertIn("CONTRE_PASSE_FORMAT", codes_de(r, "CONTRE_PASSE"))
+
+    def test_etape_du_resultat(self):
+        d = dossier_f1()
+        self.assertEqual(traiter(d)["etape"], "DOSSIER")
+        self.assertEqual(traiter(d, exiger=True)["etape"], "COMPLET")
+        self.assertEqual(traiter(d, contre_passe_de(d))["etape"], "COMPLET")
+
+
+class TestComplementsDates(unittest.TestCase):
+    TARD = "2026-12-04T23:30:00Z"                 # 00 h 30 à Paris, le 5 décembre : la séance close reste celle du 4
+
+    def test_le_jour_du_run_est_celui_de_paris_pour_les_faits_de_la_collecte(self):
+        brut = {"A": {"prochains_resultats": enveloppe("2027-03-01", dt.date(2026, 12, 5))}}
+        r = po.controler_faits(brut, PARAMS, C.lire_instant(self.TARD))
+        self.assertEqual((r["refus"], r["statuts"]["A"]["prochains_resultats"]), ([], "VALIDE"))
+        r = po.controler_faits(brut, PARAMS, C.lire_instant("2026-12-04T17:00:00Z"))      # le même jour, 18 h à Paris : le 5 est dans le futur
+        self.assertEqual([x["codes"] for x in r["refus"]], [["FAIT_DATE_FUTURE"]])
+
+    def test_le_jour_du_run_est_celui_de_paris_pour_les_faits_du_dossier(self):
+        d = dossier_de(prop_f1(), [fait_these(jour=dt.date(2026, 12, 5))])
+        r = traiter(d, collecte_=collecte(maintenant=self.TARD))
+        self.assertEqual((r["issue"], r["erreurs"], r["seance"]), ("A_COMPLETER", [], "2026-12-04"))
+        r = traiter(d)                                                                 # à 17 h UTC, le 5 est dans le futur
+        self.assertEqual(codes_de(r), ["FAIT_DATE_FUTURE"])
+
+
+class TestComplementsJournal(unittest.TestCase):
+    @staticmethod
+    def tentative(**modif):
+        etat, d = etat_fin(), dossier_f1()
+        res = {**traiter(d, etat=etat), **modif}
+        po.journaliser_tentative(etat, res, "REJETEE_CONTRAT", d, None)
+        return etat["processus"]["tentatives"][-1]
+
+    def test_douze_codes_au_plus_sont_gardes(self):
+        erreurs = [{"etape": "CONTRAT", "code": f"CODE_{i:02d}", "detail": ""} for i in range(15)]
+        self.assertEqual(self.tentative(erreurs=erreurs)["codes"], [f"CODE_{i:02d}" for i in range(12)])
+
+    def test_ligne_de_trente_caracteres_au_plus(self):
+        self.assertEqual(self.tentative(cle="L" * 40)["cle"], "L" * 30)
+        self.assertIsNone(self.tentative(cle="")["cle"])
+        self.assertIsNone(self.tentative(cle=None)["cle"])
+
+
+# ───────────────────── Compléments issus du test de mutation (phase 3) ─────────────────────
+
+def res_factice(i, **kw):
+    """Résultat minimal de traiter_dossier, tel que journaliser_tentative le lit."""
+    r = {"seance": "2026-12-04", "empreinte_dossier": f"{i:064x}", "cle": "A", "jambe": "systematique",
+         "erreurs": [{"code": "FORMAT"}], "validation": None, "faits": [], "contre_passe": None}
+    r.update(kw)
+    return r
+
+
+def scan_factice(n, seance="2026-12-04"):
+    cles = [f"L{i:02d}" for i in range(n)]
+    return {"seances": {"XPAR": seance}, "a_recouper": cles,
+            "verdicts": {c: {"entree_ref": 10.0, "stop_suggere": 9.0} for c in cles}}
+
+
+class TestComplementsDatesEtDocumentation(unittest.TestCase):
+    def test_date_stricte_refuse_tout_ce_qui_n_est_pas_du_texte(self):
+        # str(date) a la forme d'une date ISO : sans contrôle du type, un objet date passerait la forme puis ferait lever TypeError
+        for x in (dt.date(2026, 12, 4), dt.datetime(2026, 12, 4, 10), 20261204, None, b"2026-12-04", ["2026-12-04"]):
+            with self.assertRaises(ValueError, msg=repr(x)):
+                po._date_stricte(x)
+        self.assertEqual(po._date_stricte("2026-12-04"), dt.date(2026, 12, 4))
+
+    def test_ligne_a_documenter_seulement_si_tous_les_autres_filtres_passent(self):
+        filtres = ("regime", "tendance", "force_relative", "etirement", "stop")
+
+        def verdict(**changes):
+            etapes = {k: {"ok": True} for k in filtres}
+            for k, v in changes.items():
+                if v == "absente":
+                    del etapes[k]
+                else:
+                    etapes[k] = {"ok": v}
+            return {"motifs": ["RESULTATS_INCONNUS"], "etapes": etapes}
+
+        ctx = {"faits_statuts": {}}
+        self.assertEqual(po.lignes_a_documenter(PARAMS, ctx, {"A": verdict()}), {"A": {"prochains_resultats": "ABSENT"}})
+        for k in filtres:
+            for etat_de_l_etape in (False, None, "absente"):
+                self.assertEqual(po.lignes_a_documenter(PARAMS, ctx, {"A": verdict(**{k: etat_de_l_etape})}), {},
+                                 (k, etat_de_l_etape))
+
+    def test_sources_fournies_par_l_agent_sont_ecartees_sans_double_erreur(self):
+        for sources in (["x"], ["x"] * 6):
+            r = po.controle_dossier(dossier_de(proposition(sources=sources)), CTX, PARAMS)
+            self.assertEqual([e["code"] for e in r["erreurs"]], ["DOSSIER_FORMAT"], sources)
+            self.assertNotIn("sources", r["proposition"])
+
+
+class TestComplementsJournalProcessus(unittest.TestCase):
+    def test_signaux_gardes_les_soixante_derniers(self):
+        for n, gardes in ((1, 1), (59, 59), (60, 60), (61, 60), (75, 60)):
+            etat = etat_fin()
+            self.assertEqual(po.journaliser_signaux(etat, scan_factice(n)), n)
+            pr = etat["processus"]
+            self.assertEqual((len(pr["signaux"]), pr["compteurs"]["signaux"]), (gardes, n), n)
+            self.assertEqual([s["cle"] for s in pr["signaux"]], [f"L{i:02d}" for i in range(n)][-gardes:], n)
+            self.assertTrue(po.verifier_etat(po.sceller(etat))["ok"], n)
+
+    def test_tentatives_gardees_les_soixante_dernieres(self):
+        for n, gardes in ((59, 59), (60, 60), (61, 60), (70, 60)):
+            etat = etat_fin()
+            for i in range(n):
+                self.assertTrue(po.journaliser_tentative(etat, res_factice(i), "REJETEE_CONTRAT", None, None))
+            pr = etat["processus"]
+            self.assertEqual((len(pr["tentatives"]), pr["compteurs"]["dossiers"]), (gardes, n), n)
+            self.assertEqual([t["empreinte_dossier"] for t in pr["tentatives"]], [f"{i:064x}" for i in range(n)][-gardes:], n)
+            self.assertTrue(po.verifier_etat(po.sceller(etat))["ok"], n)
+
+    def test_dossiers_illisibles_distincts_comptes_chacun(self):
+        # sans empreinte (dossier illisible), l'identité de la tentative est celle du dossier brut
+        etat = etat_fin()
+        for brut, ajoutee in (({"a": 1}, True), ({"b": 2}, True), ({"a": 1}, False)):
+            self.assertEqual(po.journaliser_tentative(etat, res_factice(0, empreinte_dossier=None), "REJETEE_CONTRAT", brut, None), ajoutee)
+        pr = etat["processus"]
+        self.assertEqual((pr["compteurs"]["dossiers"], len(pr["tentatives"])), (2, 2))
+
+    def test_faits_non_verifies_relus_et_comptes(self):
+        d = dossier_f1()
+        cp = contre_passe_de(d)
+        cp["verifications"][0]["statut"] = "NON_VERIFIE"
+        r = po.enregistrer_dossier(PARAMS, etat_fin(), COLLECTE, d, cp)
+        self.assertEqual(r["verification"]["issue"], "BLOQUEE_CONTRE_PASSE")
+        pr = r["etat"]["processus"]
+        k = pr["compteurs"]
+        self.assertEqual((k["faits_verifies"], k["faits_confirmes"], k["faits_divergents"], k["faits_non_verifies"]), (2, 1, 0, 1))
+        t = pr["tentatives"][0]
+        self.assertEqual((t["faits_confirmes"], t["faits_divergents"], t["faits_non_verifies"]), (1, 0, 1))
+
+    def test_suite_donnee_au_seul_signal_de_la_seance_et_de_la_ligne(self):
+        def signal(seance, cle):
+            return {"seance": seance, "cle": cle, "entree_ref": 10.0, "stop_suggere": 9.0, "suite": None}
+
+        etat = etat_fin()
+        etat["processus"]["signaux"] = [signal("2026-12-03", "A"), signal("2026-12-04", "A"), signal("2026-12-04", "B")]
+        po.journaliser_tentative(etat, res_factice(1), "REJETEE_MOTEUR", None, None)
+        self.assertEqual([s["suite"] for s in etat["processus"]["signaux"]], [None, "REJETEE_MOTEUR", None])
+        po.journaliser_tentative(etat, res_factice(2, jambe="discretionnaire", cle="B"), "REJETEE_CONTRAT", None, None)
+        self.assertEqual([s["suite"] for s in etat["processus"]["signaux"]], [None, "REJETEE_MOTEUR", None])
+
+    def test_etat_restaure_depuis_une_sauvegarde_est_toujours_a_reecrire(self):
+        d = dossier_f1()
+        cp = contre_passe_de(d)
+        r1 = po.enregistrer_dossier(PARAMS, etat_fin(), COLLECTE, d, cp)
+        abime = copy.deepcopy(r1["etat"])
+        abime["run_seq"] += 5                                                      # sceau rompu : l'état courant est refusé
+        r2 = po.enregistrer_dossier(PARAMS, abime, COLLECTE, d, cp, sauvegardes=[r1["etat"]])
+        self.assertEqual((r2["verification"]["issue"], r2["origine_etat"]), ("ENREGISTREE", "SAUVEGARDE_1"))
+        self.assertEqual((r2["etat_modifie"], r2["etat"], r2["sauvegardes"]), (True, r1["etat"], [r1["etat"]]))
+
+
+class TestComplementsRendu(unittest.TestCase):
+    def rendre(self, dossier, cp=None, exiger=False, collecte_=None):
+        res = traiter(dossier, cp, None, exiger, collecte_)
+        return res, po.rendre_dossier(PARAMS, res, dossier, cp)
+
+    def test_aucun_ordre_pour_une_validation_refusee(self):
+        res = traiter(dossier_f1())
+        self.assertEqual(res["issue"], "A_COMPLETER")
+        self.assertIn("**Ordres prévus", po.rendre_dossier(PARAMS, res, dossier_f1(), None))
+        res["validation"] = {**res["validation"], "valide": False}
+        self.assertNotIn("Ordres", po.rendre_dossier(PARAMS, res, dossier_f1(), None))
+
+    def test_extrait_d_un_fait_de_la_cascade_neutralise(self):
+        faits = {**FAITS, "A": {"prochains_resultats": enveloppe("2027-03-01", extrait="Publication *annoncée* [ici](http://x.invalid) <b>")}}
+        _, texte = self.rendre(dossier_f1(), collecte_=collecte(faits=faits))
+        self.assertIn("« Publication \\*annoncée\\* \\[ici\\](http:\\/\\/x.invalid) \\<b\\> »", texte)
+        self.assertNotIn("*annoncée*", texte)
+
+    def test_cle_et_jambe_de_la_ligne_neutralisees(self):
+        _, texte = self.rendre(dossier_de(proposition(cle="A_*[x](http://e.invalid)")))
+        self.assertIn("**Dossier de proposition — A\\_\\*\\[x\\](http:\\/\\/e.invalid) (systematique)**", texte)
+        self.assertNotIn("A_*[x]", texte)
+
+    def test_nom_du_fait_relu_neutralise(self):
+        d = dossier_f1()
+        _, texte = self.rendre(d, contre_passe_de(d), exiger=True)
+        self.assertIn("- Relecture de prochains\\_resultats : CONFIRME", texte)
+        self.assertIn("- Relecture de F1 : CONFIRME", texte)
+        self.assertNotIn("Relecture de prochains_resultats", texte)
+
+    def test_conviction_et_horizon_formates_ou_neutralises(self):
+        _, texte = self.rendre(dossier_de(proposition(conviction=0.8, horizon_seances=20)))
+        self.assertIn("conviction 0,80 · horizon 20 séances", texte)
+        _, texte = self.rendre(dossier_de(proposition(conviction="**fort**", horizon_seances="[x](http://e.invalid)")))
+        self.assertIn("conviction \\*\\*fort\\*\\* · horizon \\[x\\](http:… séances", texte)
+        self.assertNotIn("**fort**", texte)
+        self.assertNotIn("[x](", texte)
+
+    def test_avertissements_du_contrat_seulement_ceux_du_contrat(self):
+        d = dossier_f1()
+        res = traiter(d)
+        res["avertissements"] = [{"etape": "MOTEUR", "code": "RISQUE_DIVISE_ACTIF", "detail": "drawdown 9 %"}]
+        self.assertNotIn("Avertissements du contrat", po.rendre_dossier(PARAMS, res, d, None))      # pas d'en-tête sans ligne dessous
+        res["avertissements"].append({"etape": "CONTRAT", "code": "FAIT_NON_CITE", "detail": "F2 n'est cité nulle part"})
+        texte = po.rendre_dossier(PARAMS, res, d, None)
+        self.assertIn("**Avertissements du contrat**\n- FAIT_NON_CITE : F2 n'est cité nulle part\n", texte)
+        self.assertNotIn("RISQUE_DIVISE_ACTIF", texte)
+
+    def test_notification_push_borne_a_199_caracteres(self):
+        rec = {"id": "PO-12345678", "cle": "X" * 150, "jambe": "systematique", "date_entree_prevue": "2026-12-07", "unites": 10,
+               "limite_achat": 50.5, "stop": 48.0, "expire_le": "2026-12-08"}
+        n = po.notification_proposition(rec)
+        self.assertEqual(len(n["push"]), 199)
+        self.assertTrue(n["push"].startswith("[PO-12345678] PO XXXX"))
+        court = po.notification_proposition({**rec, "cle": "A"})["push"]
+        self.assertTrue(court.endswith("Voir le dossier."))
+        self.assertLess(len(court), 199)
+
+    def test_resume_de_verification_garde_les_avertissements(self):
+        r = traiter(dossier_de(prop_f1(), [fait_these(), fait_these("F2", valeur="Autre fait, jamais cité.")]))
+        self.assertEqual([x["code"] for x in r["avertissements"]], ["FAIT_NON_CITE"])
+        self.assertEqual(po._resume_verification(r)["avertissements"], ["FAIT_NON_CITE"])
 
 # ═════════════════════════════ PHASE 3 : FIN ═════════════════════════════
 

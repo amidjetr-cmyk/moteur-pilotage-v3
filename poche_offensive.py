@@ -2920,9 +2920,9 @@ def rendre_dossier(p: dict, res: dict, dossier, contre_passe) -> str:
               f"risque {fe(t['risque_eur'])}", ""]
     if v and v["avertissements"]:
         L += ["**Avertissements du validateur**"] + [f"- {x['code']} : {_propre(x['detail'], 240)}" for x in v["avertissements"]] + [""]
-    if res["avertissements"] and not (v and v["avertissements"] == res["avertissements"]):
-        L += ["**Avertissements du contrat**"] + [f"- {x['code']} : {_propre(x['detail'], 240)}" for x in res["avertissements"]
-                                                if x["etape"] == "CONTRAT"] + [""]
+    avert_contrat = [x for x in res["avertissements"] if x["etape"] == "CONTRAT"]       # ceux du validateur sont montrés plus haut
+    if avert_contrat:
+        L += ["**Avertissements du contrat**"] + [f"- {x['code']} : {_propre(x['detail'], 240)}" for x in avert_contrat] + [""]
     if brut:
         def nombre(x):
             return fn(_flottant(x), 2) if _flottant(x) is not None else _propre(x, 20)
