@@ -2830,7 +2830,7 @@ class TestOrdresRapportNotifications(unittest.TestCase):
                "JAMBE_SUSPENDUE": e("JAMBE_SUSPENDUE", cle=""), "ARRET_POCHE": e("ARRET_POCHE", cle=""),
                "DONNEE_BLOQUANTE": e("DONNEE_BLOQUANTE", cle="", donnees={"blocages": [{"cle": "A", "motifs": ["BARRE_ABSENTE"], "detail": "d"}]}),
                "RATTRAPAGE_TROP_LONG": e("RATTRAPAGE_TROP_LONG", cle=""), "REVUE_12_MOIS": e("REVUE_12_MOIS", cle="")}
-        self.assertEqual(set(cas), po.EVENEMENTS_NOTIFIES)                                      # chaque type notifié a son texte
+        self.assertEqual(set(cas), po.EVENEMENTS_NOTIFIES - EVENEMENTS_DU_REEL)                 # chaque type notifié du papier a son texte
         for type_, ev in cas.items():
             self.assertTrue(ev["notifier"], type_)
             push, message = po._texte_notification(ev)
@@ -2840,6 +2840,10 @@ class TestOrdresRapportNotifications(unittest.TestCase):
             self.assertTrue(message.startswith("**PO · "), type_)
         for t in ("TP1_ATTEINT", "STOP_RELEVE", "STOP_TOUCHE", "SORTIE_EXECUTEE", "ENTREE_NON_EXECUTEE", "PROPOSITION_EXPIREE", "DISJONCTEUR_NORMAL"):
             self.assertFalse(e(t)["notifier"], t)
+
+
+EVENEMENTS_DU_REEL = {"ENTREE_A_CONFIRMER", "ENTREE_NON_CONFIRMEE", "SORTIE_A_CONFIRMER", "CONFIRMATION_ATTENDUE", "STOP_NATIF_ABSENT",
+                      "STOP_A_RELEVER"}
 
 
 class TestEnregistrement(unittest.TestCase):
@@ -3131,16 +3135,21 @@ class TestCommandesPhase2(_AideCommandes, unittest.TestCase):
         self.assertEqual((r["origine_etat"], r["mode"], r["positions"]), ("SAUVEGARDE_1", "OFFICIEL", 1))
         self.assertIn("restauré", lire(os.path.join(self.sortie, "rapport_poche.md")))
 
-    def test_mode_reel_refuse_code_2(self):
+    def test_mode_reel_sans_bloc_refuse_code_2(self):
+        """Mode « reel » sans le bloc du passage au réel : ni état créé, ni séance évaluée, ni rapport."""
         reel = {**PRIVES, "mode": "reel"}
         with open(self.params, "w", encoding="utf-8") as f:
             json.dump(reel, f)
         h = C.empreinte(reel)
         code, out = self.lancer("etat-initial", *self.communs(etat=False, empreinte_params=h), "--seance", "2026-12-04", "--sortie", self.sortie)
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 2, out)
+        self.assertFalse(os.path.exists(os.path.join(self.sortie, "etat_poche.json")))
+        r = json.loads(out)
+        self.assertEqual(r["erreur"], "paramètres invalides")
+        self.assertTrue(any("reel" in x for x in r["details"]), r)
         code, out = self.lancer("evaluer", *self.communs(empreinte_params=h), "--collecte", self.collecte_du(JOURS[0]), "--sortie", self.sortie)
-        self.assertEqual(code, 2)
-        self.assertIn("reel", json.loads(out)["erreur"])
+        self.assertEqual(code, 2, out)
+        self.assertTrue(any("reel" in x for x in json.loads(out)["details"]))
         self.assertFalse(os.path.exists(os.path.join(self.sortie, "rapport_poche.md")))
 
     def test_decisions(self):
@@ -5349,7 +5358,7 @@ class TestCommandesPhase3(_AideCommandes, unittest.TestCase):
         code, out = self.lancer("enregistrer-proposition", *self.communs(empreinte_params=C.empreinte(reel)), "--collecte", self.collecte,
                                 "--dossier", self.dossier, "--contre-passe", self.contre_passe, "--sortie", self.sortie)
         self.assertEqual(code, 2, out)
-        self.assertIn("reel", json.loads(out)["erreur"])
+        self.assertTrue(any("reel" in x for x in json.loads(out)["details"]), out)
 
     # ── chaîne complète sous python3 -I ──
 
