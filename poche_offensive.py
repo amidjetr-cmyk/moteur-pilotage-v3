@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 poche_offensive.py — calcul déterministe de la « poche offensive » (Phase 1 : brique de calcul ; Phase 2 : exécution
-quotidienne, journal, indicateurs et rapport).
+quotidienne, journal, indicateurs et rapport ; Phase 3 : contrat de l'agent, faits sourcés, contre-passe, journal de processus).
 
 Satellite long seul, sans levier, décisions sur clôtures quotidiennes. Ce fichier ne passe aucun ordre.
 
@@ -16,7 +16,7 @@ Principes (hérités de moteur_v3.py)
   n'ajoute pas le dossier du script à sys.path, un `import moteur_v3` y échouerait. Calendriers, empreintes
   et recoupement des clôtures sont réutilisés, pas copiés.
 
-Périmètre (Phases 1 et 2)
+Périmètre (Phases 1 à 3)
 - Instruments en EUR, calendrier Euronext (XPAR) seulement : pas de change, pas d'autre place.
 - Pas de renfort sur une position ouverte, pas de vente à découvert, pas de dérivés.
 - Mode « papier » seulement : les exécutions sont simulées (ouverture de séance, coûts inclus). Le mode « reel »
@@ -30,6 +30,17 @@ Exécution quotidienne (evaluer)
   bloquante, clôture non recoupée par deux sources) : la séance n'est pas marquée traitée, une alerte est émise.
 - Une séance déjà traitée n'est jamais rejouée (mode CONTROLE : rapport sans écriture d'état).
 
+Contrat de l'agent (Phase 3 ; CONTRAT_AGENT.md)
+- Faits sourcés : chaque fait de la collecte est une enveloppe {valeur, source, url, date_obs, extrait} ou « non fourni » ;
+  seuls les faits valides alimentent la cascade, un fait refusé vaut un fait absent (NO_TRADE par défaut).
+- Une proposition est remise dans un dossier {schema, proposition, faits} dont la thèse cite ses faits ([F1]) ; une contre-passe
+  séparée (consignes et gabarit produits par gabarit-contre-passe) relit chaque fait et recommande de maintenir ou d'abandonner.
+  Elle est liée au dossier exact par une empreinte et ne peut que bloquer ; « séparée » est une procédure de l'agent, que le code
+  ne peut pas établir : il établit que la passe porte sur ce dossier, qu'elle est complète, et il compte combien de fois elle
+  change la décision. Après un blocage, une seule chance par ligne et par séance.
+- Le journal de processus de l'état (schéma 0.3.0) compte signaux, dossiers et issues (rejets compris) ; indicateurs_processus
+  mesure les critères d'entrée en Phase 4 (0 violation, 100 % d'invalidations valides, au moins 20 signaux) sans les juger.
+
 Commandes
   selftest                  vecteurs de contrôle internes
   version                   version et empreintes (ce fichier, cœur)
@@ -38,20 +49,26 @@ Commandes
   verifier-etat             contrôle d'intégrité d'un état
   scan                      verdict de l'univers (cascade déterministe), sans appel à l'agent
   valider-proposition       validation d'une proposition de trade : rejets codés, ou taille et plan de sortie
-  enregistrer-proposition   valide, puis retient la proposition dans l'état (exécution simulée à l'ouverture suivante)
+  verifier-faits            contrôle des faits sourcés de la collecte ; lignes dont seuls les faits manquent (a_documenter)
+  verifier-proposition      contrôle d'un dossier (puis de sa contre-passe) sans rien écrire dans l'état
+  gabarit-contre-passe      consignes et gabarit de la contre-passe d'un dossier recevable
+  enregistrer-proposition   dossier + contre-passe contrôlés, proposition retenue dans l'état (exécution simulée à l'ouverture
+                            suivante) ; toute tentative, rejets compris, est journalisée
   evaluer                   exécution quotidienne : séances à traiter, évènements, indicateurs, ordres, rapport
   decision                  décision humaine datée : versement, retrait, levée de frein, violation, abandon, sortie
 
-Codes de sortie : 0 succès ; 1 refus métier (proposition rejetée, décision refusée, état invalide, selftest en
-échec) ; 2 paramètres refusés (empreinte, garde-fous, mode non géré) ; 3 empreinte du cœur refusée ; 4 état refusé ;
-5 entrée illisible (JSON, fichier absent, horodatage manquant) ; 6 données bloquantes : séance non traitée,
-état inchangé (hors alerte), rapport produit.
+Codes de sortie : 0 succès ; 1 refus métier (proposition ou dossier rejeté ou bloqué, fait refusé, décision refusée, état
+invalide, selftest en échec ; enregistrer-proposition ne sort en 0 que si la proposition est retenue) ; 2 paramètres refusés
+(empreinte, garde-fous, mode non géré) ; 3 empreinte du cœur refusée ; 4 état refusé ; 5 entrée illisible (JSON, fichier
+absent, horodatage manquant) ; 6 données bloquantes : séance non traitée, état inchangé (hors alerte), rapport produit.
 
 Bibliothèque : séries et indicateurs, verdict_setup, taille_position, plan_sortie, evaluer_barre, état scellé
 (etat_vide, verifier_etat, sceller), cycle de vie d'une position (enregistrer_proposition, ouvrir_position,
 appliquer_barre), freins (maj_garde_fous, lever_gel, lever_suspension, lever_arret, enregistrer_violation), kpi,
-et l'orchestration (determiner_mode, controler_donnees, rejouer_seance, evaluer, rapport). Toute fonction qui
-modifie l'état le fait en place : appeler sceller() avant de l'écrire (evaluer travaille sur une copie).
+orchestration (determiner_mode, controler_donnees, rejouer_seance, evaluer, rapport) et contrat de l'agent
+(controler_faits, controle_dossier, controle_contre_passe, traiter_dossier, gabarit_contre_passe, enregistrer_dossier,
+indicateurs_processus, rendre_dossier). Toute fonction qui modifie l'état le fait en place : appeler sceller() avant de
+l'écrire (evaluer et enregistrer_dossier travaillent sur une copie).
 """
 from __future__ import annotations
 
@@ -63,21 +80,23 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import types
+import urllib.parse
 
 sys.dont_write_bytecode = True
 
-VERSION = "0.2.0-phase2"
+VERSION = "0.3.0-phase3"
 SCHEMA_PARAMS = "params-poche-offensive"
 SCHEMA_ETAT = "etat-poche-offensive"
-VERSION_SCHEMA_ETAT = "0.2.0"          # majeure.mineure doivent coïncider : un état d'une autre version est refusé
+VERSION_SCHEMA_ETAT = "0.3.0"          # majeure.mineure doivent coïncider : un état d'une autre version est refusé
 JOURNAL_MAX = 60
 HISTORIQUE_MAX = 160                   # points hebdomadaires de valorisation (≈ 3 ans)
 LIMITE_RATTRAPAGE = 20                 # séances rejouables en une exécution ; au-delà, revue manuelle
 UNIVERS_MAX = 30
 MARCHES_SUPPORTES = ("XPAR",)
-SECTIONS = ("risque", "disjoncteurs", "signal", "stop", "sortie", "frais")
+SECTIONS = ("risque", "disjoncteurs", "signal", "stop", "sortie", "frais", "faits")
 CLES_INSTRUMENT = {"marche", "devise", "type", "theme", "enveloppe", "indice", "sauts_valides", "exigences_cloture"}
 CLES_EXIGENCES = {"sources_min", "primaire_requise", "tolerance"}
 TYPES_INSTRUMENT = ("action", "etf")
@@ -85,6 +104,13 @@ ENVELOPPES = ("PEA", "CTO")
 JAMBES = ("systematique", "discretionnaire")
 NIVEAUX = ("NORMAL", "RISQUE_DIVISE", "GEL")
 UN_JOUR = dt.timedelta(days=1)
+# Hôte nommé (jamais une adresse IP), caractères d'URL usuels (ni espace, ni guillemet, ni chevron, ni accent),
+# date ISO stricte (pas de forme « semaine » acceptée par certaines versions de Python), identifiants de faits.
+HOTE = re.compile(r"(?=.{4,100}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,23}")
+URL_CARS = re.compile(r"[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+")
+DATE_ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+ID_FAIT = re.compile(r"F[0-9]{1,2}")
+CITATION = re.compile(r"\[(F[0-9]{1,2})\]")
 
 # Paramètres génériques. Le bloc privé (params.json) les surcharge ; valider_params() refuse les valeurs
 # au-delà des garde-fous codés ici. Les seuils de drawdown sont des grandeurs positives (0,08 = −8 %).
@@ -135,6 +161,12 @@ DEFAUTS_POCHE = {
         "time_stop_seances": 30, "time_stop_r_min": 1.0,
     },
     "frais": {"pct_par_ordre": 0.001, "spread_pct": 0.001},
+    "faits": {
+        "fraicheur_resultats_jours": 14,    # date des prochains résultats : lue il y a 14 jours au plus
+        "fraicheur_historique_jours": 180,  # mouvements passés des jours de résultats
+        "fraicheur_these_jours": 5,         # faits d'un dossier (actualité, catalyseur) : lus il y a 5 jours au plus
+        "hotes_autorises": [],              # suffixes de domaine acceptés pour les liens ; vide : tout hôte https
+    },
 }
 
 
@@ -217,6 +249,11 @@ def _flottant(x):
     return v if math.isfinite(v) else None
 
 
+def _est_nombre(x) -> bool:
+    """Nombre JSON fini : ni booléen, ni texte (contrairement à _flottant, qui tolère « 12,5 » écrit en texte)."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def _arrondi(x, n=6):
     return None if x is None else round(float(x), n)
 
@@ -293,6 +330,8 @@ def valider_params(p: dict) -> list:
     if len(univers) > UNIVERS_MAX:
         err.append(f"univers : {UNIVERS_MAX} valeurs au plus ({len(univers)})")
     for cle, u in sorted(univers.items()):
+        if not 0 < len(cle) <= 30:
+            err.append(f"univers.{cle[:30]} : clé de 30 caractères au plus (elle figure dans le journal de processus)")
         if not isinstance(u, dict):
             err.append(f"univers.{cle} : objet attendu")
             continue
@@ -387,6 +426,13 @@ def valider_params(p: dict) -> list:
     f = p.get("frais", {})
     num("frais.pct_par_ordre", f.get("pct_par_ordre"), 0, 0.01)
     num("frais.spread_pct", f.get("spread_pct"), 0, 0.02)
+    fa = p.get("faits", {})
+    num("faits.fraicheur_resultats_jours", fa.get("fraicheur_resultats_jours"), 1, 30, entier=True)
+    num("faits.fraicheur_historique_jours", fa.get("fraicheur_historique_jours"), 1, 365, entier=True)
+    num("faits.fraicheur_these_jours", fa.get("fraicheur_these_jours"), 1, 14, entier=True)
+    hotes = fa.get("hotes_autorises")
+    if not (isinstance(hotes, list) and len(hotes) <= 50 and all(isinstance(x, str) and HOTE.fullmatch(x) for x in hotes)):
+        err.append("faits.hotes_autorises : 50 domaines au plus, en minuscules (par exemple « euronext.com »)")
     return err
 
 
@@ -819,6 +865,23 @@ def planifier_sortie(pos: dict, raison: str, date) -> dict:
 
 CHAMPS_COMPTEURS = ("n", "gagnants", "perdants", "somme_r", "somme_r2", "gains_r", "pertes_r")
 
+# Journal de processus : ce que l'agent a produit, mesuré par le code (signaux vus, dossiers soumis, issue de chacun).
+# Les compteurs ne sont jamais purgés ; les listes ne gardent que les derniers éléments.
+SIGNAUX_MAX = 60
+TENTATIVES_MAX = 60
+PORTE_SIGNAUX_MIN = 20                 # critère d'entrée en Phase 4 : au moins 20 signaux journalisés
+COMPTEURS_PROCESSUS = ("jours_scannes", "signaux", "dossiers", "enregistres", "rejets_contrat", "rejets_moteur",
+                       "bloques_contre_passe", "sans_invalidation", "passes", "passes_sur_valides", "passes_decisives",
+                       "faits_verifies", "faits_confirmes", "faits_divergents", "faits_non_verifies")
+ISSUES = ("ENREGISTREE", "REJETEE_CONTRAT", "REJETEE_MOTEUR", "BLOQUEE_CONTRE_PASSE")
+CHAMPS_SIGNAL = ("seance", "cle", "entree_ref", "stop_suggere", "suite")
+CHAMPS_TENTATIVE = ("id", "seance", "cle", "jambe", "issue", "codes", "empreinte_dossier", "recommandation", "faits",
+                    "faits_confirmes", "faits_divergents", "faits_non_verifies", "proposition")
+
+
+def processus_vide() -> dict:
+    return {"signaux": [], "tentatives": [], "derniere_scan": None, "compteurs": {k: 0 for k in COMPTEURS_PROCESSUS}}
+
 
 def _compteurs_vides() -> dict:
     base = {"n": 0, "gagnants": 0, "perdants": 0, "somme_r": 0.0, "somme_r2": 0.0, "gains_r": 0.0, "pertes_r": 0.0}
@@ -843,7 +906,8 @@ def etat_vide(p: dict, seance=None) -> dict:
          "suspensions": {"discretionnaire": {"active": False, "depuis": None, "r_ref": 0.0}},
          "arret": {"actif": False, "motifs": [], "depuis": None, "base": {"n": 0, "somme_r": 0.0, "date": None}},
          "violations": [], "revues": [], "evenements": [], "journal_runs": [], "historique": [],
-         "stats": {"dd_max": 0.0, "dd_max_date": None}, "suivi": {"revue_12m_k": 0, "revues_12m": []}}
+         "stats": {"dd_max": 0.0, "dd_max_date": None}, "suivi": {"revue_12m_k": 0, "revues_12m": []},
+         "processus": processus_vide()}
     return sceller(e)
 
 
@@ -852,6 +916,26 @@ POS_CHAMPS = ("id", "cle", "jambe", "theme", "date_entree", "entree", "unites", 
               "couts_entree", "produit_brut", "couts_sortie", "derniere_raison")
 PROP_CHAMPS = ("id", "cle", "jambe", "theme", "date_decision", "date_entree_prevue", "expire_le", "entree_ref",
                "stop", "unites", "limite_achat", "risque_eur", "niveau")
+
+
+def _erreurs_processus(pr: dict) -> list:
+    """Structure du journal de processus : compteurs entiers, listes bornées, champs des entrées."""
+    err = []
+    if any(k not in pr for k in ("signaux", "tentatives", "derniere_scan", "compteurs")):
+        return ["processus : champs signaux, tentatives, derniere_scan, compteurs attendus"]
+    c = pr["compteurs"]
+    if not isinstance(c, dict) or any(not isinstance(c.get(k), int) or isinstance(c.get(k), bool) or c[k] < 0
+                                      for k in COMPTEURS_PROCESSUS):
+        err.append("processus.compteurs : entiers positifs ou nuls attendus (" + ", ".join(COMPTEURS_PROCESSUS) + ")")
+    for nom, champs, mx in (("signaux", CHAMPS_SIGNAL, SIGNAUX_MAX), ("tentatives", CHAMPS_TENTATIVE, TENTATIVES_MAX)):
+        liste = pr[nom]
+        if not isinstance(liste, list) or len(liste) > mx:
+            err.append(f"processus.{nom} : liste de {mx} éléments au plus attendue")
+        elif any(not isinstance(x, dict) or any(k not in x for k in champs) for x in liste):
+            err.append(f"processus.{nom} : champs {', '.join(champs)} attendus")
+        elif nom == "tentatives" and any(x["issue"] not in ISSUES for x in liste):
+            err.append("processus.tentatives : issue inconnue")
+    return err
 
 
 def verifier_etat(etat) -> dict:
@@ -865,7 +949,7 @@ def verifier_etat(etat) -> dict:
         erreurs.append(f"version_schema incompatible : {etat.get('version_schema')!r} (attendu {VERSION_SCHEMA_ETAT})")
     if etat.get("empreinte") != coeur().empreinte(etat):
         erreurs.append("empreinte différente du contenu (état modifié ou mal recopié)")
-    for k in ("capital", "positions", "propositions", "compteurs", "disjoncteur", "suspensions", "arret", "stats", "suivi"):
+    for k in ("capital", "positions", "propositions", "compteurs", "disjoncteur", "suspensions", "arret", "stats", "suivi", "processus"):
         if not isinstance(etat.get(k), dict):
             erreurs.append(f"{k} : objet attendu")
     for k in ("journal", "violations", "revues", "evenements", "journal_runs", "historique"):
@@ -896,6 +980,7 @@ def verifier_etat(etat) -> dict:
         erreurs.append("stats : champs dd_max, dd_max_date attendus")
     if "revue_12m_k" not in etat["suivi"] or not isinstance(etat["suivi"].get("revues_12m"), list):
         erreurs.append("suivi : champs revue_12m_k, revues_12m attendus")
+    erreurs.extend(_erreurs_processus(etat["processus"]))
     if len(etat["historique"]) > HISTORIQUE_MAX:
         erreurs.append(f"historique : {HISTORIQUE_MAX} points au plus")
     if any(not isinstance(x, dict) or any(k not in x for k in ("d", "eq", "verse", "idx")) for x in etat["historique"]):
@@ -1471,12 +1556,204 @@ def valider_proposition(prop, etat: dict, ctx: dict, p: dict, series: dict) -> d
 
 
 # ════════════════════════════════════════════════════════════════════════════
+# 8b. Faits sourcés (« non fourni » plutôt qu'inventer)
+# ════════════════════════════════════════════════════════════════════════════
+# L'agent ne fournit aucun fait « nu » : chaque fait est une enveloppe {valeur, source, url, date_obs, extrait} ou la
+# mention explicite « non fourni ». Seuls les faits valides alimentent la cascade ; un fait refusé vaut un fait absent
+# (NO_TRADE par défaut) et reste visible (scan, rapport). Le code contrôle la forme, le lien, la date et la fraîcheur.
+# Il ne peut pas contrôler que l'extrait dit ce que la valeur affirme : c'est le rôle de la contre-passe, qui relit
+# la source séparément (§ 9b), puis de l'utilisateur, qui a le lien et l'extrait sous les yeux.
+
+NON_FOURNI = "non fourni"
+CHAMPS_FAIT = ("valeur", "source", "url", "date_obs", "extrait")
+FAITS_CASCADE = {"prochains_resultats": "fraicheur_resultats_jours", "mouvements_resultats_pct": "fraicheur_historique_jours"}
+
+
+def _texte(v, mx):
+    """Texte non vide de `mx` caractères au plus (espaces de bord retirés), sinon None."""
+    return v.strip() if isinstance(v, str) and 0 < len(v.strip()) <= mx else None
+
+
+def _date_stricte(x) -> dt.date:
+    """AAAA-MM-JJ et rien d'autre (ValueError sinon) : le résultat ne dépend pas de la version de Python."""
+    if not isinstance(x, str) or not DATE_ISO.fullmatch(x):
+        raise ValueError("AAAA-MM-JJ attendu")
+    return dt.date.fromisoformat(x)
+
+
+def _valeur_date(v):
+    return _date_stricte(v).isoformat()
+
+
+def _valeur_mouvements(v):
+    """Mouvements du jour des résultats passés, en fractions du cours (0,08 = 8 %) : de 1 à 12 nombres."""
+    if not (isinstance(v, list) and 1 <= len(v) <= 12):
+        raise ValueError("liste de 1 à 12 nombres attendue (fractions du cours : 0,08 = 8 %)")
+    if not all(_est_nombre(x) for x in v):
+        raise ValueError("nombres finis attendus (ni texte, ni booléen)")
+    return [float(x) for x in v]
+
+
+def _valeur_texte(v):
+    t = _texte(v, 300)
+    if t is None:
+        raise ValueError("texte de 300 caractères au plus attendu")
+    return t
+
+
+def controle_lien(url, hotes=()) -> tuple:
+    """(code, détail), code None si le lien est acceptable : https, nom de domaine (ni adresse IP, ni identifiants, ni
+    port), caractères d'URL usuels (rien qui puisse sortir d'une ligne de rapport) et, si la liste `hotes` est
+    renseignée, domaine autorisé. Aucun accès réseau : le lien n'est pas ouvert."""
+    if not isinstance(url, str) or not 0 < len(url) <= 200 or not URL_CARS.fullmatch(url):
+        return "FAIT_URL_INVALIDE", "lien : 200 caractères au plus, caractères d'URL usuels (ni espace, ni guillemet, ni accent)"
+    try:
+        s = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "FAIT_URL_INVALIDE", "lien illisible"
+    hote = s.netloc.lower()
+    if s.scheme != "https" or not HOTE.fullmatch(hote):
+        return "FAIT_URL_INVALIDE", "lien : https et nom de domaine exigés (ni adresse IP, ni identifiants, ni port)"
+    if hotes and not any(hote == h or hote.endswith("." + h) for h in hotes):
+        return "FAIT_HOTE_NON_AUTORISE", f"{hote} : domaine hors de la liste autorisée"
+    return None, ""
+
+
+def controle_fait(fait, jour: dt.date, fraicheur: int, hotes, valeur) -> tuple:
+    """Enveloppe d'un fait → (fait normalisé | None, [(code, détail)]). `valeur` normalise la valeur ou lève ValueError.
+    Fraîcheur : `date_obs` (jour de lecture de la source) ne dépasse pas `jour` et date de `fraicheur` jours au plus."""
+    if not isinstance(fait, dict):
+        return None, [("FAIT_FORMAT", "enveloppe attendue : objet {valeur, source, url, date_obs, extrait}, ou « non fourni »")]
+    err = []
+    inconnus = sorted(str(k) for k in set(fait) - set(CHAMPS_FAIT))
+    if inconnus:
+        err.append(("FAIT_FORMAT", "champs inconnus : " + ", ".join(inconnus)))
+    val = None
+    if "valeur" not in fait:
+        err.append(("FAIT_VALEUR", "valeur absente"))
+    else:
+        try:
+            val = valeur(fait["valeur"])
+        except ValueError as e:
+            err.append(("FAIT_VALEUR", str(e)))
+    src = _texte(fait.get("source"), 80)
+    if src is None:
+        err.append(("FAIT_SOURCE_MANQUANTE", "source : nom de la source attendu (80 caractères au plus)"))
+    code, detail = controle_lien(fait.get("url"), hotes)
+    if code:
+        err.append((code, detail))
+    d = None
+    try:
+        d = _date_stricte(fait.get("date_obs"))
+    except ValueError:
+        err.append(("FAIT_DATE_INVALIDE", "date_obs : AAAA-MM-JJ attendu (jour de lecture de la source)"))
+    if d is not None:
+        age = (jour - d).days
+        if age < 0:
+            err.append(("FAIT_DATE_FUTURE", f"date_obs {d.isoformat()} postérieure au jour du run ({jour.isoformat()})"))
+        elif age > fraicheur:
+            err.append(("FAIT_PERIME", f"lu il y a {age} jours (au plus {fraicheur})"))
+    ext = _texte(fait.get("extrait"), 300)
+    if ext is None:
+        err.append(("FAIT_EXTRAIT_MANQUANT", "extrait : citation de la source attendue (300 caractères au plus)"))
+    if err:
+        return None, err
+    return {"valeur": val, "source": src, "url": fait["url"], "date_obs": d.isoformat(), "extrait": ext}, []
+
+
+def est_non_fourni(v) -> bool:
+    return isinstance(v, str) and v.strip().casefold() == NON_FOURNI
+
+
+def controler_faits(brut, p: dict, maintenant) -> dict:
+    """Contrôle les faits de la collecte ({ligne: {champ: enveloppe | « non fourni »}}).
+    Renvoie `valides` ({ligne: {champ: valeur}}, la seule chose que lit la cascade), `sources` (enveloppes normalisées),
+    `statuts` ({ligne: {champ: VALIDE | NON_FOURNI | REFUSE | ABSENT}} ; ABSENT ne concerne que les actions) et `refus`."""
+    fa, univers = p["faits"], p["univers"]
+    jour = maintenant.astimezone(coeur().PARIS).date()
+    valides, sources, statuts, refus = {}, {}, {}, []
+
+    def refuser(cle, champ, erreurs):
+        refus.append({"cle": cle, "champ": champ, "codes": [c for c, _ in erreurs], "detail": " ; ".join(d for _, d in erreurs)})
+
+    brut = brut or {}
+    if not isinstance(brut, dict):
+        refuser("", "", [("FAIT_FORMAT", "faits : objet {ligne: {champ: enveloppe}} attendu")])
+        brut = {}
+    for cle in sorted(str(k) for k in brut if k not in univers):
+        refuser(cle, "", [("FAIT_LIGNE_INCONNUE", "ligne absente de l'univers")])
+    for cle in sorted(univers):
+        champs, statuts[cle] = brut.get(cle), {}
+        if champs is None:
+            champs = {}
+        elif not isinstance(champs, dict):
+            refuser(cle, "", [("FAIT_FORMAT", "objet {champ: enveloppe} attendu")])
+            champs = {}
+        for champ in sorted(str(k) for k in champs if k not in FAITS_CASCADE):
+            refuser(cle, champ, [("FAIT_CHAMP_INCONNU", "champs admis : " + ", ".join(FAITS_CASCADE))])
+        for champ, fraicheur in FAITS_CASCADE.items():
+            if champ not in champs:
+                if univers[cle]["type"] != "etf":
+                    statuts[cle][champ] = "ABSENT"
+            elif est_non_fourni(champs[champ]):
+                statuts[cle][champ] = "NON_FOURNI"
+            else:
+                env, erreurs = controle_fait(champs[champ], jour, fa[fraicheur], fa["hotes_autorises"],
+                                             _valeur_date if champ == "prochains_resultats" else _valeur_mouvements)
+                if erreurs:
+                    statuts[cle][champ] = "REFUSE"
+                    refuser(cle, champ, erreurs)
+                else:
+                    statuts[cle][champ] = "VALIDE"
+                    valides.setdefault(cle, {})[champ] = env["valeur"]
+                    sources.setdefault(cle, {})[champ] = env
+    return {"valides": valides, "sources": sources, "statuts": statuts, "refus": refus}
+
+
+def lignes_a_documenter(p: dict, ctx: dict, verdicts: dict) -> dict:
+    """Actions dont seuls les faits manquent : tous les autres filtres de la cascade passent, mais l'étape « résultats »
+    n'a pas ce qu'il lui faut. {ligne: {champ: statut}} ; statut ABSENT, NON_FOURNI, REFUSE ou DATE_PASSEE (date
+    valide mais déjà échue : chercher la suivante). Une ligne bloquée ailleurs n'a pas besoin de ses faits."""
+    out, statuts = {}, ctx.get("faits_statuts") or {}
+    for cle in sorted(verdicts):
+        v = verdicts[cle]
+        date_inconnue = "RESULTATS_INCONNUS" in v["motifs"]
+        sans_historique = "RESULTATS_DANS_L_HORIZON_SANS_HISTORIQUE" in v["motifs"]
+        if p["univers"][cle]["type"] == "etf" or not (date_inconnue or sans_historique):
+            continue
+        if not all(v["etapes"].get(k, {}).get("ok") is True for k in ("regime", "tendance", "force_relative", "etirement", "stop")):
+            continue
+        manque = {}
+        if date_inconnue:
+            s = statuts.get(cle, {}).get("prochains_resultats", "ABSENT")
+            manque["prochains_resultats"] = "DATE_PASSEE" if s == "VALIDE" else s
+        if sans_historique:
+            manque["mouvements_resultats_pct"] = statuts.get(cle, {}).get("mouvements_resultats_pct", "ABSENT")
+        out[cle] = manque
+    return out
+
+
+def verifier_faits(p: dict, collecte: dict) -> dict:
+    """Porte d'entrée des faits de la collecte (sur le modèle de verifier-rapport) : `ok` si aucun fait n'est refusé.
+    Un fait absent ou « non fourni » n'est pas une erreur : il rend la ligne non négociable (NO_TRADE), rien de plus."""
+    ctx, series = contexte_depuis_collecte(collecte, p), series_depuis_collecte(collecte, p)
+    verdicts = {}
+    for cle in sorted(p["univers"]):
+        u = p["univers"][cle]
+        verdicts[cle] = verdict_setup(cle, u, series[cle], series.get(u.get("indice") or p["indice_reference"]), ctx, p)
+    return {"ok": not ctx["faits_refus"], "refus": ctx["faits_refus"], "statuts": ctx["faits_statuts"],
+            "a_documenter": lignes_a_documenter(p, ctx, verdicts), "version": VERSION}
+
+
+# ════════════════════════════════════════════════════════════════════════════
 # 9. Contexte et scan
 # ════════════════════════════════════════════════════════════════════════════
 
 def contexte_depuis_collecte(collecte: dict, p: dict) -> dict:
     """Instant, dernières séances clôturées, faits sourcés, observations. Le VIX n'est lu que si le filtre est
-    actif, et seulement recoupé (deux sources, même règle que la clôture) : sinon il reste inconnu."""
+    actif, et seulement recoupé (deux sources, même règle que la clôture) : sinon il reste inconnu.
+    `faits` ne contient que les faits valides (valeurs nues, pour la cascade) ; `faits_sources` leurs enveloppes,
+    `faits_statuts` l'état de chaque fait attendu, `faits_refus` ce qui a été refusé et pourquoi."""
     c = coeur()
     brut = (collecte.get("run") or {}).get("maintenant")
     if not brut:
@@ -1490,8 +1767,9 @@ def contexte_depuis_collecte(collecte: dict, p: dict) -> dict:
         q = c.valider_observations(obs, "VIX", seances["XNYS"], "volatilite", None, 0, {"sources_min": 2})
         if c.qualite_suffit_pour_transition(q):
             vix = q["valeur"]
-    return {"maintenant": maintenant, "seances": seances, "vix": vix,
-            "faits": collecte.get("faits") or {}, "observations": obs}
+    fx = controler_faits(collecte.get("faits"), p, maintenant)
+    return {"maintenant": maintenant, "seances": seances, "vix": vix, "faits": fx["valides"], "faits_sources": fx["sources"],
+            "faits_statuts": fx["statuts"], "faits_refus": fx["refus"], "observations": obs}
 
 
 def series_depuis_collecte(collecte: dict, p: dict) -> dict:
@@ -1526,7 +1804,383 @@ def scan(p: dict, etat: dict, collecte: dict, ctx=None, series=None) -> dict:
             "jambe_discretionnaire_suspendue": etat["suspensions"]["discretionnaire"]["active"],
             "arret": etat["arret"]["actif"], "candidats": [r["cle"] for r in ordre],
             "a_recouper": [r["cle"] for r in ordre if r["verdict"] == "LONG_OK"],
-            "verdicts": res, "version": VERSION}
+            "a_documenter": lignes_a_documenter(p, ctx, res), "faits": ctx.get("faits_statuts") or {},
+            "faits_refus": ctx.get("faits_refus") or [], "verdicts": res, "version": VERSION}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 9b. Dossier de proposition et contre-passe
+# ════════════════════════════════════════════════════════════════════════════
+# L'agent remet un dossier {proposition, faits sourcés} : la thèse cite ses faits ([F1], [F2]…). Une passe séparée, la
+# contre-passe, relit chaque fait à la source, formule les objections et recommande de maintenir ou d'abandonner ; elle
+# est liée à CE dossier par son empreinte : modifier la proposition ou un fait après la passe l'invalide. Le code applique
+# le contrat, puis le validateur de propositions (§ 8) ; la contre-passe ne peut que bloquer : jamais débloquer, jamais
+# modifier la taille ni les niveaux. « Séparée » est une procédure de l'agent (CONTRAT_AGENT.md), pas une propriété que
+# le code peut établir : il établit que la passe porte sur ce dossier exact, qu'elle est complète, et il compte combien
+# de fois elle a changé la décision.
+
+SCHEMA_DOSSIER = "dossier-poche-offensive"
+SCHEMA_CONTRE_PASSE = "contre-passe-poche-offensive"
+FAITS_DOSSIER_MAX = 8
+OBJECTIONS = (2, 6)
+GRAVITES = ("FAIBLE", "MOYENNE", "FORTE")
+STATUTS_VERIFICATION = ("CONFIRME", "DIVERGE", "NON_VERIFIE")
+RECOMMANDATIONS = ("MAINTENIR", "ABANDONNER")
+CODES_AVIS = ("CONTRE_PASSE_ABANDON", "FAIT_CONTESTE", "FAIT_NON_VERIFIE")      # avis qui bloquent ; le reste est de forme
+DESCRIPTIONS_FAITS = {
+    "prochains_resultats": "date de la prochaine publication des résultats de la société (AAAA-MM-JJ)",
+    "mouvements_resultats_pct": "variation du cours le jour de chacune des dernières publications de résultats, "
+                                "en fractions du cours (0,08 = 8 %) : liste de 1 à 12 nombres"}
+
+
+def controle_dossier(dossier, ctx: dict, p: dict) -> dict:
+    """Contrat du dossier. Renvoie `erreurs` et `avertissements` ([{code, detail}]), `faits` (thèse : {id: fait normalisé}),
+    `cle`, `jambe`, `proposition` (la proposition à soumettre au validateur, `sources` déduites des faits cités dans la thèse ;
+    None si elle est illisible) et `citations`."""
+    err, avt = [], []
+
+    def e(code, detail=""):
+        err.append({"code": code, "detail": detail})
+
+    out = {"erreurs": err, "avertissements": avt, "faits": {}, "cle": None, "jambe": None, "proposition": None, "citations": []}
+    if not isinstance(dossier, dict):
+        e("DOSSIER_FORMAT", "dossier : objet JSON attendu")
+        return out
+    if dossier.get("schema") != SCHEMA_DOSSIER:
+        e("DOSSIER_FORMAT", f"schema : {SCHEMA_DOSSIER!r} attendu")
+    inconnus = sorted(str(k) for k in set(dossier) - {"schema", "proposition", "faits"})
+    if inconnus:
+        e("DOSSIER_FORMAT", "champs inconnus : " + ", ".join(inconnus))
+    brut = dossier.get("proposition")
+    if not isinstance(brut, dict):
+        e("DOSSIER_FORMAT", "proposition : objet attendu")
+        brut = None
+    bruts = dossier.get("faits")
+    lisibles = isinstance(bruts, list) and len(bruts) <= FAITS_DOSSIER_MAX
+    if not lisibles:
+        e("DOSSIER_FORMAT", f"faits : liste de {FAITS_DOSSIER_MAX} faits au plus attendue (vide si aucun)")
+        bruts = []
+    if brut is not None:
+        out["cle"] = (brut["cle"].strip() or None) if isinstance(brut.get("cle"), str) else None
+        out["jambe"] = brut["jambe"].strip() if isinstance(brut.get("jambe"), str) and brut["jambe"].strip() in JAMBES else None
+
+    jour = ctx["maintenant"].astimezone(coeur().PARIS).date()
+    ids = set()
+    for i, f in enumerate(bruts):
+        ident = f.get("id") if isinstance(f, dict) else None
+        if not isinstance(ident, str) or not ID_FAIT.fullmatch(ident):
+            e("FAIT_FORMAT", f"faits[{i}].id : identifiant F1, F2… attendu")
+        elif ident in ids:
+            e("FAIT_DOUBLON", f"{ident} déclaré plusieurs fois")
+        else:
+            ids.add(ident)
+            fait, erreurs = controle_fait({k: v for k, v in f.items() if k != "id"}, jour, p["faits"]["fraicheur_these_jours"],
+                                          p["faits"]["hotes_autorises"], _valeur_texte)
+            for code, detail in erreurs:
+                e(code, f"{ident} : {detail}")
+            if fait is not None:
+                out["faits"][ident] = fait
+    if brut is None:
+        return out
+
+    # Citations : la thèse, la contre-thèse et l'invalidation ne s'appuient que sur des faits du dossier.
+    cites = {}
+    for champ in ("these", "contre_these", "invalidation"):
+        texte = brut.get(champ) if isinstance(brut.get(champ), str) else ""
+        cites[champ] = list(dict.fromkeys(CITATION.findall(texte)))
+        for ident in cites[champ]:
+            if lisibles and ident not in ids:          # une liste de faits illisible n'a pas à valoir autant d'erreurs de citation
+                e("CITATION_INCONNUE", f"{champ} cite [{ident}], fait absent du dossier")
+    out["citations"] = sorted({i for v in cites.values() for i in v} & ids)
+    for ident in sorted(ids - set(out["citations"])):
+        avt.append({"code": "FAIT_NON_CITE", "detail": f"{ident} n'est cité nulle part : le retirer ou le citer"})
+
+    prop = dict(brut)
+    if "sources" in prop:
+        e("DOSSIER_FORMAT", "proposition.sources : déduites des faits cités dans la thèse, à ne pas fournir")
+        del prop["sources"]
+    sources = [f"{out['faits'][i]['source']} — {out['faits'][i]['url']}" for i in cites["these"] if i in out["faits"]]
+    if sources:
+        prop["sources"] = sources[:5]
+    _, rejets = _schema_proposition(prop)
+    for r in rejets:
+        e(r["code"], r["detail"])
+    if not rejets:
+        out["proposition"] = prop
+    return out
+
+
+def _egaux(a, b) -> bool:
+    """Valeurs de faits égales : dates identiques, ou listes de mouvements égales (à l'ordre près, à 1e-9)."""
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(abs(x - y) <= 1e-9 for x, y in zip(sorted(a), sorted(b)))
+    return a == b
+
+
+def controle_contre_passe(cp, empreinte, attendus: dict, hotes=()) -> dict:
+    """Contrat de la contre-passe. `attendus` : {fait: (type, valeur déclarée)} ; type « date », « mouvements » ou « texte ».
+    Un fait typé n'est confirmé que si la valeur relue est égale à la valeur déclarée (comparaison faite par le code : le
+    statut annoncé par la passe ne suffit pas). Renvoie `erreurs` (forme : passe inexploitable), `avis` (la passe est
+    exploitable et s'oppose), le détail des faits et `bien_formee`."""
+    erreurs, avis = [], []
+    res = {"erreurs": erreurs, "avis": avis, "recommandation": None, "objections": 0, "objections_fortes": 0,
+           "confirmes": 0, "divergents": 0, "non_verifies": 0, "bien_formee": False}
+
+    def e(code, detail=""):
+        erreurs.append({"code": code, "detail": detail})
+
+    if not isinstance(cp, dict):
+        e("CONTRE_PASSE_FORMAT", "contre-passe : objet JSON attendu")
+        return res
+    if cp.get("schema") != SCHEMA_CONTRE_PASSE:
+        e("CONTRE_PASSE_FORMAT", f"schema : {SCHEMA_CONTRE_PASSE!r} attendu")
+    inconnus = sorted(str(k) for k in set(cp) - {"schema", "dossier_empreinte", "objections", "verifications", "recommandation", "motif"})
+    if inconnus:
+        e("CONTRE_PASSE_FORMAT", "champs inconnus : " + ", ".join(inconnus))
+    if cp.get("dossier_empreinte") != empreinte:
+        e("CONTRE_PASSE_PERIMEE", "l'empreinte ne correspond pas au dossier soumis : la proposition, un fait ou la séance a "
+                                  "changé depuis la passe, ou la passe porte sur un autre dossier")
+        return res
+    obj = cp.get("objections")
+    if not isinstance(obj, list) or not OBJECTIONS[0] <= len(obj) <= OBJECTIONS[1]:
+        e("CONTRE_PASSE_FORMAT", f"objections : de {OBJECTIONS[0]} à {OBJECTIONS[1]} objections attendues")
+        obj = []
+    for i, o in enumerate(obj):
+        if not isinstance(o, dict) or set(o) != {"gravite", "texte"} or o["gravite"] not in GRAVITES or _texte(o["texte"], 300) is None:
+            e("CONTRE_PASSE_FORMAT", f"objections[{i}] : {{gravite ({', '.join(GRAVITES)}), texte (300 caractères au plus)}} attendu")
+            continue
+        res["objections"] += 1
+        res["objections_fortes"] += o["gravite"] == "FORTE"
+    ver = cp.get("verifications")
+    if not isinstance(ver, list) or len(ver) > 2 * FAITS_DOSSIER_MAX:
+        e("CONTRE_PASSE_FORMAT", "verifications : liste attendue")
+        ver = []
+    vus = {}
+    for i, v in enumerate(ver):
+        cadre = isinstance(v, dict) and set(v) == {"fait", "statut", "valeur_lue", "url"}
+        if not cadre or v["statut"] not in STATUTS_VERIFICATION or not isinstance(v["fait"], str):
+            e("CONTRE_PASSE_FORMAT", f"verifications[{i}] : {{fait, statut ({', '.join(STATUTS_VERIFICATION)}), valeur_lue, url}} attendu")
+            continue
+        code, detail = controle_lien(v["url"], hotes)
+        if code:
+            e("CONTRE_PASSE_FORMAT", f"verifications[{i}].url : {detail}")
+        lue = v["valeur_lue"]
+        if not (_texte(lue, 300) is not None or _est_nombre(lue)
+                or (isinstance(lue, list) and 1 <= len(lue) <= 12 and all(_est_nombre(x) for x in lue))):
+            e("CONTRE_PASSE_FORMAT", f"verifications[{i}].valeur_lue : texte (300 caractères), nombre ou liste de nombres attendu")
+        if v["fait"] not in attendus:
+            e("VERIFICATION_INCONNUE", f"{v['fait']} n'est pas un fait de ce dossier")
+        elif v["fait"] in vus:
+            e("VERIFICATION_DOUBLON", f"{v['fait']} vérifié plusieurs fois")
+        else:
+            vus[v["fait"]] = v
+    for ident in sorted(set(attendus) - set(vus)):
+        e("VERIFICATION_MANQUANTE", f"{ident} : aucune relecture fournie")
+    rec = cp.get("recommandation")
+    if rec not in RECOMMANDATIONS:
+        e("CONTRE_PASSE_FORMAT", "recommandation : " + " ou ".join(RECOMMANDATIONS))
+    motif = _texte(cp.get("motif"), 400)
+    if motif is None:
+        e("CONTRE_PASSE_FORMAT", "motif : texte de 400 caractères au plus attendu")
+    if rec == "MAINTENIR" and res["objections_fortes"]:
+        e("CONTRE_PASSE_INCOHERENTE", "une objection de gravité FORTE est incompatible avec MAINTENIR")
+    res["recommandation"] = rec if rec in RECOMMANDATIONS else None
+    res["bien_formee"] = not erreurs
+    if erreurs:
+        return res
+    for ident in sorted(vus):
+        v, (genre, declaree) = vus[ident], attendus[ident]
+        lue, egal = v["valeur_lue"], None
+        if v["statut"] == "CONFIRME" and genre != "texte":
+            try:
+                egal = _egaux(_valeur_date(lue) if genre == "date" else _valeur_mouvements(lue), declaree)
+            except ValueError:
+                egal = False
+        if v["statut"] == "NON_VERIFIE":
+            res["non_verifies"] += 1
+            avis.append({"code": "FAIT_NON_VERIFIE", "detail": f"{ident} : la source n'a pas pu être relue"})
+        elif v["statut"] == "DIVERGE" or egal is False:
+            res["divergents"] += 1
+            avis.append({"code": "FAIT_CONTESTE", "detail": f"{ident} : relu {json.dumps(lue, ensure_ascii=False)}, déclaré "
+                                                            f"{json.dumps(declaree, ensure_ascii=False)}"})
+        else:
+            res["confirmes"] += 1
+    if rec == "ABANDONNER":
+        avis.append({"code": "CONTRE_PASSE_ABANDON", "detail": motif})
+    return res
+
+
+def traiter_dossier(p: dict, etat: dict, collecte: dict, dossier, contre_passe=None, exiger_contre_passe=False,
+                    ctx=None, series=None) -> dict:
+    """Dossier (puis contre-passe) → issue, sans rien écrire. Étapes : CONTRAT (forme du dossier, citations, faits, une seule
+    chance par ligne et par séance après un blocage), MOTEUR (validateur de propositions), CONTRE_PASSE (forme, puis avis).
+    Issue : REJETEE_CONTRAT, REJETEE_MOTEUR, BLOQUEE_CONTRE_PASSE, A_COMPLETER (dossier recevable, contre-passe à produire)
+    ou ENREGISTRABLE. Le moteur est consulté dès que la proposition est lisible, pour que l'agent voie toutes les raisons
+    d'un refus en un seul passage ; il n'est jamais court-circuité par un avis favorable de la contre-passe."""
+    c = coeur()
+    ctx = ctx or contexte_depuis_collecte(collecte, p)
+    series = series or series_depuis_collecte(collecte, p)
+    d = controle_dossier(dossier, ctx, p)
+    erreurs = [{"etape": "CONTRAT", **x} for x in d["erreurs"]]
+    avert = [{"etape": "CONTRAT", **x} for x in d["avertissements"]]
+    cle = d["cle"]
+    u = p["univers"].get(cle) if cle is not None else None
+    seance = ctx["seances"][u["marche"] if u else "XPAR"]
+    empreinte = None
+    if isinstance(dossier, dict) and isinstance(dossier.get("proposition"), dict) and isinstance(dossier.get("faits"), list):
+        empreinte = c.empreinte({"proposition": dossier["proposition"], "faits": dossier["faits"], "seance": seance.isoformat(),
+                                 "faits_cascade": (ctx["faits_sources"].get(cle) or {}) if u else {}})
+    bloquees = {t["id"] for t in etat["processus"]["tentatives"]
+                if u and t["cle"] == cle and t["seance"] == seance.isoformat() and t["issue"] == "BLOQUEE_CONTRE_PASSE"}
+    if bloquees and not (empreinte is not None and contre_passe is not None
+                         and _id_tentative(seance.isoformat(), empreinte, contre_passe, "BLOQUEE_CONTRE_PASSE") in bloquees):
+        # une seule chance par ligne et par séance : ni autre dossier, ni autre contre-passe sur le même dossier (la passe ne se
+        # rejoue pas jusqu'à l'avis voulu) ; seule la resoumission identique est reçue, elle rend le même blocage sans le recompter
+        erreurs.append({"etape": "CONTRAT", "code": "NOUVELLE_PASSE_INTERDITE",
+                        "detail": f"{cle} a été bloquée par la contre-passe à la séance du {seance.isoformat()} : "
+                                  "ni nouveau dossier, ni nouvelle contre-passe sur cette ligne avant la séance suivante"})
+    val = None
+    if d["proposition"] is not None:
+        val = valider_proposition(d["proposition"], etat, ctx, p, series)
+        erreurs += [{"etape": "MOTEUR", **x} for x in val["rejets"]]
+        avert += [{"etape": "MOTEUR", **x} for x in val["avertissements"]]
+    cp = None
+    if not any(x["etape"] == "CONTRAT" for x in erreurs):
+        if contre_passe is None:
+            if exiger_contre_passe:
+                erreurs.append({"etape": "CONTRAT", "code": "CONTRE_PASSE_MANQUANTE",
+                                "detail": "pas d'enregistrement sans contre-passe liée à ce dossier (empreinte_dossier)"})
+        else:
+            attendus = {i: ("texte", f["valeur"]) for i, f in d["faits"].items()}
+            for champ, f in (ctx["faits_sources"].get(cle) or {}).items():
+                attendus[champ] = ("date" if champ == "prochains_resultats" else "mouvements", f["valeur"])
+            cp = controle_contre_passe(contre_passe, empreinte, attendus, p["faits"]["hotes_autorises"])
+            erreurs += [{"etape": "CONTRE_PASSE", **x} for x in cp["erreurs"] + cp["avis"]]
+    de_forme = [x for x in erreurs if x["etape"] == "CONTRAT" or (x["etape"] == "CONTRE_PASSE" and x["code"] not in CODES_AVIS)]
+    if de_forme:
+        issue = "REJETEE_CONTRAT"
+    elif any(x["etape"] == "MOTEUR" for x in erreurs):
+        issue = "REJETEE_MOTEUR"
+    elif erreurs:
+        issue = "BLOQUEE_CONTRE_PASSE"
+    else:
+        issue = "ENREGISTRABLE" if contre_passe is not None else "A_COMPLETER"
+    resume = None if cp is None else {k: cp[k] for k in ("recommandation", "objections", "objections_fortes", "confirmes",
+                                                         "divergents", "non_verifies", "bien_formee")}
+    return {"etape": "DOSSIER" if contre_passe is None and not exiger_contre_passe else "COMPLET", "issue": issue,
+            "enregistrable": issue == "ENREGISTRABLE", "erreurs": erreurs, "avertissements": avert,
+            "empreinte_dossier": empreinte, "seance": seance.isoformat(), "cle": cle, "jambe": d["jambe"],
+            "faits": sorted(d["faits"]), "citations": d["citations"], "validation": val, "contre_passe": resume,
+            "detail_faits": {"dossier": d["faits"], "cascade": (ctx["faits_sources"].get(cle) or {}) if u else {}},
+            "version": VERSION}
+
+
+def gabarit_contre_passe(p: dict, etat: dict, collecte: dict, dossier) -> dict:
+    """Consignes et gabarit pour la contre-passe d'un dossier recevable. Les consignes sont tout ce que la passe doit recevoir
+    (la proposition, ce qu'il faut relire et où) : elles omettent à dessein les valeurs déclarées des faits chiffrés et les
+    extraits, pour que la relecture soit indépendante. Le gabarit a la forme exacte attendue, empreinte comprise, et reste
+    invalide tant que les statuts, gravités et recommandation ne sont pas remplis. Lève ValueError si le dossier est refusé."""
+    ctx = contexte_depuis_collecte(collecte, p)
+    r = traiter_dossier(p, etat, collecte, dossier, ctx=ctx)
+    if r["issue"] in ("REJETEE_CONTRAT", "REJETEE_MOTEUR"):
+        raise ValueError("dossier refusé (" + ", ".join(x["code"] for x in r["erreurs"]) + ") : corriger avant la contre-passe")
+    d = controle_dossier(dossier, ctx, p)
+    a_relire = [{"fait": i, "affirmation": f["valeur"], "source": f["source"], "url": f["url"]} for i, f in sorted(d["faits"].items())]
+    for champ, f in sorted((ctx["faits_sources"].get(r["cle"]) or {}).items()):
+        a_relire.append({"fait": champ, "a_relire": DESCRIPTIONS_FAITS[champ], "source": f["source"], "url": f["url"]})
+    consignes = {"proposition": dossier["proposition"], "a_relire": a_relire,
+                 "rappel": f"objections : de {OBJECTIONS[0]} à {OBJECTIONS[1]} (gravité {', '.join(GRAVITES)}) ; "
+                           f"statut de relecture : {', '.join(STATUTS_VERIFICATION)} ; recommandation : {', '.join(RECOMMANDATIONS)}"}
+    gabarit = {"schema": SCHEMA_CONTRE_PASSE, "dossier_empreinte": r["empreinte_dossier"],
+               "objections": [{"gravite": "", "texte": ""} for _ in range(OBJECTIONS[0])],
+               "verifications": [{"fait": x["fait"], "statut": "", "valeur_lue": "", "url": ""} for x in a_relire],
+               "recommandation": "", "motif": ""}
+    return {"consignes": consignes, "gabarit": gabarit}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 9c. Journal de processus : signaux, dossiers, issue de chacun
+# ════════════════════════════════════════════════════════════════════════════
+
+def _id_tentative(seance: str, dossier, contre_passe, issue: str) -> str:
+    """Identifiant d'une tentative : même séance, même dossier (son empreinte, à défaut le dossier brut), même contre-passe et
+    même issue donnent le même identifiant. Sert à ne compter qu'une fois une resoumission identique, et à la reconnaître."""
+    return coeur().empreinte({"seance": seance, "dossier": dossier, "contre_passe": contre_passe, "issue": issue})[:12]
+
+
+def journaliser_signaux(etat: dict, sc: dict) -> int:
+    """Journalise les signaux LONG_OK du scan de la séance (une fois par séance). Renvoie leur nombre."""
+    pr, seance = etat["processus"], sc["seances"]["XPAR"]
+    if pr["derniere_scan"] == seance:
+        return 0
+    pr["derniere_scan"] = seance
+    pr["compteurs"]["jours_scannes"] += 1
+    for cle in sc["a_recouper"]:
+        v = sc["verdicts"][cle]
+        pr["signaux"].append({"seance": seance, "cle": cle, "entree_ref": v["entree_ref"], "stop_suggere": v["stop_suggere"],
+                              "suite": None})
+    pr["compteurs"]["signaux"] += len(sc["a_recouper"])
+    pr["signaux"] = pr["signaux"][-SIGNAUX_MAX:]
+    return len(sc["a_recouper"])
+
+
+def journaliser_tentative(etat: dict, res: dict, issue: str, dossier, contre_passe) -> bool:
+    """Ajoute au journal de processus la tentative décrite par `res` (traiter_dossier). Une tentative identique (même
+    dossier, même contre-passe, même issue, même séance) n'est comptée qu'une fois : un second appel après une panne n'ajoute
+    rien. Renvoie True si elle a été ajoutée. Si la ligne est un signal du jour, le signal retient la suite donnée."""
+    pr, cp = etat["processus"], res["contre_passe"] or {}
+    ident = _id_tentative(res["seance"], res["empreinte_dossier"] or dossier, contre_passe, issue)
+    if any(t["id"] == ident for t in pr["tentatives"]):
+        return False
+    codes = sorted({x["code"] for x in res["erreurs"]})
+    val = res["validation"]
+    entree = {"id": ident, "seance": res["seance"], "cle": (res["cle"] or "")[:30] or None, "jambe": res["jambe"], "issue": issue,
+              "codes": codes[:12],
+              "empreinte_dossier": res["empreinte_dossier"], "recommandation": cp.get("recommandation"),
+              "faits": len(res["faits"]), "faits_confirmes": cp.get("confirmes", 0), "faits_divergents": cp.get("divergents", 0),
+              "faits_non_verifies": cp.get("non_verifies", 0),
+              "proposition": val["id"] if issue == "ENREGISTREE" and val else None}
+    pr["tentatives"] = (pr["tentatives"] + [entree])[-TENTATIVES_MAX:]
+    k = pr["compteurs"]
+    k["dossiers"] += 1
+    k[{"ENREGISTREE": "enregistres", "REJETEE_CONTRAT": "rejets_contrat", "REJETEE_MOTEUR": "rejets_moteur",
+       "BLOQUEE_CONTRE_PASSE": "bloques_contre_passe"}[issue]] += 1
+    k["sans_invalidation"] += "INVALIDATION_MANQUANTE" in codes
+    if cp.get("bien_formee"):
+        k["passes"] += 1
+        k["passes_sur_valides"] += issue in ("ENREGISTREE", "BLOQUEE_CONTRE_PASSE")
+        k["passes_decisives"] += issue == "BLOQUEE_CONTRE_PASSE"
+        k["faits_verifies"] += cp["confirmes"] + cp["divergents"] + cp["non_verifies"]
+        k["faits_confirmes"] += cp["confirmes"]
+        k["faits_divergents"] += cp["divergents"]
+        k["faits_non_verifies"] += cp["non_verifies"]
+    if res["jambe"] == "systematique":
+        for s in pr["signaux"]:
+            if s["cle"] == res["cle"] and s["seance"] == res["seance"]:
+                s["suite"] = issue
+    return True
+
+
+def enregistrer_dossier(p: dict, etat_prec, collecte: dict, dossier, contre_passe=None, sauvegardes=None) -> dict:
+    """Seul chemin d'enregistrement de l'agent : dossier et contre-passe contrôlés, proposition retenue dans l'état si tout
+    passe (elle sera exécutée, en simulation, à l'ouverture suivante), et dans tous les cas la tentative est journalisée
+    (rejets compris : le journal mesure ce que l'agent produit, pas seulement ce qui réussit). L'état doit être à jour."""
+    etat0, origine = _etat_de_travail(p, etat_prec, sauvegardes)
+    res = traiter_dossier(p, etat0, collecte, dossier, contre_passe, exiger_contre_passe=True)
+    etat, rec = copy.deepcopy(etat0), None
+    if res["enregistrable"]:
+        rec = enregistrer_proposition(etat, res["validation"], p)
+    issue = "ENREGISTREE" if rec else res["issue"]
+    journalise = journaliser_tentative(etat, res, issue, dossier, contre_passe)
+    nouvelle = rec is not None and etat0["propositions"].get(rec["id"]) != rec
+    changement = journalise or nouvelle
+    if changement:
+        etat["run_seq"] += 1
+        sceller(etat)
+    modifie = changement or origine != "COURANT"
+    return {"verification": {**res, "issue": issue}, "enregistree": rec, "origine_etat": origine,
+            "etat": etat if changement else etat0, "etat_modifie": modifie,
+            "sauvegardes": [etat0] if modifie else list(sauvegardes or [])[:1]}
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1848,6 +2502,31 @@ def statut_freins(etat: dict, p: dict, date) -> dict:
                       "violations_mois": len(violations_du_mois(etat, date)), "violations_max": d["arret_violations_mois"]}}
 
 
+def _part(n, d):
+    return _arrondi(n / d, 4) if d else None
+
+
+def indicateurs_processus(etat: dict) -> dict:
+    """Ce que l'agent a produit, mesuré : signaux vus, dossiers soumis et issue de chacun, effet de la contre-passe, accord
+    de la relecture des faits. `porte` : les critères d'entrée en Phase 4 (0 violation, 100 % des dossiers avec une
+    invalidation valide, au moins PORTE_SIGNAUX_MIN signaux journalisés), mesurés ici et jugés par l'utilisateur."""
+    pr = etat["processus"]
+    k, d = pr["compteurs"], pr["compteurs"]["dossiers"]
+    porte = {"violations": {"valeur": len(etat["violations"]), "seuil": 0, "ok": not etat["violations"]},
+             "invalidation": {"valeur": _part(d - k["sans_invalidation"], d), "seuil": 1.0, "ok": d > 0 and k["sans_invalidation"] == 0},
+             "signaux": {"valeur": k["signaux"], "seuil": PORTE_SIGNAUX_MIN, "ok": k["signaux"] >= PORTE_SIGNAUX_MIN}}
+    porte["ok"] = all(x["ok"] for x in porte.values())
+    return {"jours_scannes": k["jours_scannes"], "signaux": k["signaux"],
+            "signaux_recents": len(pr["signaux"]), "signaux_recents_suivis": sum(1 for x in pr["signaux"] if x["suite"] is not None),
+            "dossiers": d, "enregistres": k["enregistres"], "rejets_contrat": k["rejets_contrat"],
+            "rejets_moteur": k["rejets_moteur"], "bloques_contre_passe": k["bloques_contre_passe"],
+            "invalidation_valide_pct": porte["invalidation"]["valeur"],
+            "passes": k["passes"], "passes_sur_valides": k["passes_sur_valides"], "passes_decisives": k["passes_decisives"],
+            "contre_passe_change_decision_pct": _part(k["passes_decisives"], k["passes_sur_valides"]),
+            "faits_verifies": k["faits_verifies"], "faits_divergents": k["faits_divergents"], "faits_non_verifies": k["faits_non_verifies"],
+            "faits_en_desaccord_pct": _part(k["faits_divergents"] + k["faits_non_verifies"], k["faits_verifies"]), "porte": porte}
+
+
 def indicateurs(etat: dict, p: dict, perf: dict, date) -> dict:
     cap, eq = etat["capital"], equity(etat)
     return {"valeur": {"poche_eur": _arrondi(eq, 2), "cash_eur": _arrondi(cap["cash"], 2),
@@ -1857,7 +2536,7 @@ def indicateurs(etat: dict, p: dict, perf: dict, date) -> dict:
             "drawdown": {"actuel": _arrondi(drawdown_poche(etat), 4), "max": etat["stats"]["dd_max"],
                          "max_date": etat["stats"]["dd_max_date"], "hwm": cap["hwm"]},
             "global": kpi(etat["compteurs"]), "jambes": {j: kpi(etat["compteurs"]["par_jambe"][j]) for j in JAMBES},
-            "performance": perf, "freins": statut_freins(etat, p, date)}
+            "performance": perf, "freins": statut_freins(etat, p, date), "processus": indicateurs_processus(etat)}
 
 
 def ordres_actifs(etat: dict) -> dict:
@@ -1931,6 +2610,8 @@ def evaluer(p: dict, etat_prec, collecte: dict, sauvegardes=None) -> dict:
     if traitees:
         evts += controle_revue_12_mois(etat, perf, cible.isoformat(), instant)
     ecrire = mode["mode"] != "CONTROLE"
+    a_jour = etat["derniere_seance"] == cible.isoformat()
+    sc = scan(p, etat, collecte, ctx, series) if a_jour else None
     crees, a_envoyer = [], []
     if ecrire:
         for e in evts:
@@ -1942,16 +2623,16 @@ def evaluer(p: dict, etat_prec, collecte: dict, sauvegardes=None) -> dict:
             "seances": traitees, "evenements_crees": crees, "version": VERSION}])[-c.JOURNAL_RUNS_MAX:]
         a_envoyer = _evenements_a_envoyer(etat, cible, crees)      # marqués envoyés avant le scellement
         c.purger_evenements(etat, cible)
+        if sc is not None:
+            journaliser_signaux(etat, sc)
         sceller(etat)
     ids_avant = {x["id"] for x in etat0["journal"]}
-    a_jour = etat["derniere_seance"] == cible.isoformat()
     modifie = ecrire or origine != "COURANT"
     return {"version": VERSION, "mode": mode, "origine_etat": origine, "erreurs_etat_courant": erreurs_courant,
             "seances_traitees": traitees, "blocages": blocages, "evenements": evts, "evenements_crees": crees,
             "a_envoyer": a_envoyer, "trades_clos": [x for x in etat["journal"] if x["id"] not in ids_avant],
             "indicateurs": indicateurs(etat, p, perf, d_etat or cible), "ordres": ordres_actifs(etat),
-            "scan": scan(p, etat, collecte, ctx, series) if a_jour else None,
-            "etat": etat, "etat_modifie": modifie, "sauvegardes": [etat0] if modifie else list(sauvegardes or [])[:1]}
+            "scan": sc, "etat": etat, "etat_modifie": modifie, "sauvegardes": [etat0] if modifie else list(sauvegardes or [])[:1]}
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -2133,6 +2814,31 @@ def rapport(p: dict, res: dict) -> str:
         if not longs and not veille:
             L.append("- Aucun candidat : NO_TRADE sur tout l'univers.")
         L.append("")
+        if sc["a_documenter"]:
+            L.append("**Faits à documenter** (seuls ces faits empêchent la cascade d'aboutir ; « non fourni » plutôt que d'inventer)")
+            L += [f"- {_propre(k, 30)} : " + ", ".join(f"{champ} ({statut})" for champ, statut in m.items())
+                  for k, m in sc["a_documenter"].items()]
+            L.append("")
+        if sc["faits_refus"]:
+            L.append("**Faits refusés par le contrôle** (traités comme absents)")
+            L += [f"- {_propre(r['cle'] or '?', 30)}" + (f" · {_propre(r['champ'], 30)}" if r["champ"] else "")
+                  + f" : {', '.join(r['codes'])} ({_propre(r['detail'], 200)})" for r in sc["faits_refus"]]
+            L.append("")
+    pi = ind["processus"]
+    pt = pi["porte"]
+    L += ["**Processus de l'agent** (mesuré par le code ; une mesure, pas un jugement)",
+          f"- Signaux journalisés : {pi['signaux']} sur {pi['jours_scannes']} séance(s) scannée(s) · dossiers soumis : {pi['dossiers']} "
+          f"(enregistrés {pi['enregistres']}, refusés par le contrat {pi['rejets_contrat']}, par le validateur {pi['rejets_moteur']}, "
+          f"bloqués par la contre-passe {pi['bloques_contre_passe']})",
+          f"- Dossiers avec une invalidation valide : {fp(pi['invalidation_valide_pct'], 0)} · la contre-passe a changé la décision dans "
+          f"{pi['passes_decisives']} cas sur {pi['passes_sur_valides']} · faits relus en désaccord ou non relus : "
+          f"{pi['faits_divergents'] + pi['faits_non_verifies']} sur {pi['faits_verifies']}",
+          "- Critères d'entrée en Phase 4 : "
+          + " · ".join(f"{nom} {'✓' if pt[cle]['ok'] else '✗'}" for nom, cle in (
+              (f"{pt['violations']['valeur']} violation(s) (0 exigée)", "violations"),
+              (f"invalidations valides {fp(pt['invalidation']['valeur'], 0)} (100 % exigés)", "invalidation"),
+              (f"signaux {pt['signaux']['valeur']}/{pt['signaux']['seuil']}", "signaux")))
+          + (" → remplis (l'entrée en Phase 4 reste votre décision)." if pt["ok"] else " → non remplis."), ""]
     L.append("**Indicateurs en R** (multiples du risque initial, nets de coûts)")
     L += ["| | Global | Systématique | Discrétionnaire |", "| --- | --- | --- | --- |"]
     cols = [ind["global"], ind["jambes"]["systematique"], ind["jambes"]["discretionnaire"]]
@@ -2168,6 +2874,102 @@ def rapport(p: dict, res: dict) -> str:
           f"{ar['violations_mois']}/{ar['violations_max']} violations ce mois-ci", "",
           "*Simulation. Analyse, pas conseil réglementé. Aucun ordre n'a été passé.*"]
     return "\n".join(L)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 11b. Rendu du dossier et notification de proposition (texte produit par le code)
+# ════════════════════════════════════════════════════════════════════════════
+
+LIBELLES_ISSUES = {"ENREGISTREE": "ENREGISTRÉE (exécution simulée à la prochaine ouverture)",
+                   "ENREGISTRABLE": "ENREGISTRABLE (rien n'est écrit : vérification seulement)",
+                   "A_COMPLETER": "DOSSIER RECEVABLE, contre-passe à produire",
+                   "REJETEE_CONTRAT": "REFUSÉE : le contrat n'est pas respecté", "REJETEE_MOTEUR": "REFUSÉE par le validateur de la poche",
+                   "BLOQUEE_CONTRE_PASSE": "BLOQUÉE par la contre-passe"}
+
+
+def _propre(texte, n=300) -> str:
+    """Texte d'agent mis sur une seule ligne, sans caractère de contrôle, et neutralisé pour le Markdown : il ne peut ni ouvrir
+    un titre, ni créer un lien, ni fausser un tableau du rapport où il figure. Le texte du fichier source n'est pas modifié."""
+    t = " ".join("".join(ch if ch.isprintable() else " " for ch in str(texte)).split())
+    t = t if len(t) <= n else t[:n - 1] + "…"
+    t = re.sub(r"([\\`*_\[\]<>|#!~])", r"\\\1", t)
+    return t.replace("://", ":\\/\\/")            # un lien écrit dans le texte n'est pas cliquable
+
+
+def rendre_dossier(p: dict, res: dict, dossier, contre_passe) -> str:
+    """Dossier lisible : issue, ordres à passer, texte de l'agent (cité, non vérifié), faits avec leur source, contre-passe,
+    contrôles. Tout le texte de l'agent passe par `_propre`."""
+    c = coeur()
+    fe, fd, fn = c.fmt_eur, c.fmt_date, c.fmt_nombre
+    v, cp = res["validation"], res["contre_passe"]
+    brut = dossier.get("proposition") if isinstance(dossier, dict) and isinstance(dossier.get("proposition"), dict) else {}
+    L = [f"**Dossier de proposition — {_propre(res['cle'] or '?', 30)} ({_propre(res['jambe'] or '?', 20)})** · séance du {fd(res['seance'])}"
+         f" · empreinte du dossier {res['empreinte_dossier'] or 'n.d.'}",
+         f"**Issue : {LIBELLES_ISSUES.get(res['issue'], res['issue'])}**", ""]
+    if res["erreurs"]:
+        L += ["**Refus et avis**"] + [f"- {x['etape']} · {x['code']}" + (f" : {_propre(x['detail'], 240)}" if x["detail"] else "")
+                                    for x in res["erreurs"]] + [""]
+    if v and v["valide"] and res["issue"] in ("ENREGISTREE", "ENREGISTRABLE", "A_COMPLETER"):
+        # seul un dossier enregistré donne des ordres à passer ; refusé ou bloqué, il n'en donne aucun
+        t, pl = v["taille"], v["plan_sortie"]
+        L += ["**Ordres à passer** (par vous, chez le courtier ; rien n'est passé par ce programme)" if res["issue"] == "ENREGISTREE"
+              else "**Ordres prévus si le dossier est enregistré** (ne rien placer avant son enregistrement)",
+              f"- ACHAT {res['cle']} : {t['unites']} titre(s) à l'ouverture du {fd(v['date_entree_prevue'], False)}, limite {fe(v['limite_achat'])} "
+              f"(référence {fe(v['ordres_a_passer'][0]['reference'])}) ; annulé si l'ouverture dépasse la limite",
+              f"- STOP à {fe(pl['stop_initial'])} dès l'exécution ; objectif TP1 {fe(pl['tp1_prix'])} ({pl['tp1_unites']} titre(s)) ; "
+              f"risque {fe(t['risque_eur'])}", ""]
+    if v and v["avertissements"]:
+        L += ["**Avertissements du validateur**"] + [f"- {x['code']} : {_propre(x['detail'], 240)}" for x in v["avertissements"]] + [""]
+    if res["avertissements"] and not (v and v["avertissements"] == res["avertissements"]):
+        L += ["**Avertissements du contrat**"] + [f"- {x['code']} : {_propre(x['detail'], 240)}" for x in res["avertissements"]
+                                                if x["etape"] == "CONTRAT"] + [""]
+    if brut:
+        def nombre(x):
+            return fn(_flottant(x), 2) if _flottant(x) is not None else _propre(x, 20)
+
+        L += ["**Proposition de l'agent** (texte cité, non vérifié par le code)",
+              f"- Entrée {nombre(brut.get('entree'))} · stop {nombre(brut.get('stop'))}"
+              + (f" · conviction {nombre(brut['conviction'])}" if "conviction" in brut else "")
+              + (f" · horizon {_propre(brut['horizon_seances'], 10)} séances" if "horizon_seances" in brut else ""),
+              f"- Thèse : {_propre(brut.get('these'))}", f"- Contre-thèse : {_propre(brut.get('contre_these'))}",
+              f"- Invalidation : {_propre(brut.get('invalidation'), 240)}", ""]
+    det = res.get("detail_faits") or {"dossier": {}, "cascade": {}}
+    if det["dossier"] or det["cascade"]:
+        L.append("**Faits sourcés** (le lien et l'extrait permettent de vérifier ; le code n'a rien ouvert)")
+        for ident, f in sorted(det["dossier"].items()):
+            L.append(f"- [{ident}] {_propre(f['valeur'])} — {_propre(f['source'], 80)}, lu le {fd(f['date_obs'], False)} · `{f['url']}` · "
+                     f"« {_propre(f['extrait'])} »")
+        for champ, f in sorted(det["cascade"].items()):
+            val = ", ".join(fn(x * 100, 1) + " %" for x in f["valeur"]) if isinstance(f["valeur"], list) else fd(f["valeur"])
+            L.append(f"- {champ} : {val} — {_propre(f['source'], 80)}, lu le {fd(f['date_obs'], False)} · `{f['url']}` · "
+                     f"« {_propre(f['extrait'])} »")
+        L.append("")
+    if cp and cp["bien_formee"] and isinstance(contre_passe, dict):
+        L += [f"**Contre-passe** : {cp['recommandation']} (objections : {cp['objections']}, dont {cp['objections_fortes']} de gravité FORTE ; "
+              f"faits relus : {cp['confirmes']} confirmé(s), {cp['divergents']} en désaccord, {cp['non_verifies']} non relu(s))",
+              f"- Motif : {_propre(contre_passe.get('motif'))}"]
+        L += [f"- [{x['gravite']}] {_propre(x['texte'])}" for x in contre_passe["objections"]]
+        L += [f"- Relecture de {_propre(x['fait'], 30)} : {x['statut']} · lu « "
+              f"{_propre(x['valeur_lue'] if isinstance(x['valeur_lue'], str) else json.dumps(x['valeur_lue'], ensure_ascii=False), 120)} » · "
+              f"`{x['url']}`" for x in contre_passe["verifications"]]
+        L.append("")
+    if v and v.get("verdict"):
+        vd = v["verdict"]
+        L += [f"**Cascade déterministe** : {vd['verdict']}" + (f" ({', '.join(vd['motifs'])})" if vd["motifs"] else ""), ""]
+    L.append("*Simulation. Analyse, pas conseil réglementé. Le code n'a passé aucun ordre ni ouvert aucun lien.*")
+    return "\n".join(L)
+
+
+def notification_proposition(rec: dict) -> dict:
+    """Notification d'une proposition enregistrée : le push ne contient ni montant ni texte de l'agent."""
+    c = coeur()
+    push = (f"[{rec['id']}] PO {rec['cle']} : proposition d'achat enregistrée (simulation), ordre à placer avant l'ouverture du "
+            f"{c.fmt_date(rec['date_entree_prevue'], False)}. Voir le dossier.")
+    message = (f"**PO · Proposition enregistrée · {rec['cle']}** ({rec['jambe']}, réf. {rec['id']})\n\n"
+               f"- {rec['unites']} titre(s), limite {c.fmt_eur(rec['limite_achat'])}, stop {c.fmt_eur(rec['stop'])} à poser dès l'exécution ; "
+               f"valable jusqu'au {c.fmt_date(rec['expire_le'], False)} inclus.\n- Détail, faits et contre-passe : dossier.md.\n\n"
+               "*Aucun ordre n'a été passé. Simulation. Analyse, pas conseil réglementé.*")
+    return {"id": rec["id"], "push": push[:199], "message": message}
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -2328,6 +3130,47 @@ def selftest() -> dict:
     ok.append(("rattrapage de deux séances", m1["mode"] == "RATTRAPAGE" and m1["seances_a_traiter"] == ["2026-12-03", "2026-12-04"]))
     ok.append(("séance déjà traitée : contrôle", determiner_mode({"derniere_seance": "2026-12-04"}, dt.date(2026, 12, 4))["mode"] == "CONTROLE"))
     ok.append(("première exécution : une séance", determiner_mode({"derniere_seance": None}, dt.date(2026, 12, 4))["seances_a_traiter"] == ["2026-12-04"]))
+    # Phase 3. Faits sourcés : lien, date de lecture, fraîcheur.
+    ok.append(("lien : https accepté, http et adresse IP refusés",
+               controle_lien("https://exemple.invalid/a")[0] is None and controle_lien("http://exemple.invalid/a")[0] == "FAIT_URL_INVALIDE"
+               and controle_lien("https://10.0.0.1/a")[0] == "FAIT_URL_INVALIDE"))
+    fait = {"valeur": "2027-03-01", "source": "S", "url": "https://exemple.invalid/a", "date_obs": "2026-12-04", "extrait": "x"}
+    jour = dt.date(2026, 12, 4)
+
+    def codes_fait(**modif):
+        return [c_ for c_, _ in controle_fait({**fait, **modif}, jour, 14, [], _valeur_date)[1]]
+
+    ok.append(("fait sourcé : lu le jour même accepté, lu demain refusé", codes_fait() == [] and codes_fait(date_obs="2026-12-05") == ["FAIT_DATE_FUTURE"]))
+    ok.append(("fait sourcé : 14 jours acceptés, 15 refusés", codes_fait(date_obs="2026-11-20") == [] and codes_fait(date_obs="2026-11-19") == ["FAIT_PERIME"]))
+    ok.append(("fait sourcé : date mal écrite refusée", codes_fait(valeur="1/3/2027") == ["FAIT_VALEUR"]))
+    ok.append(("valeurs de faits comparées par le code", _egaux([0.01, -0.02], [-0.02, 0.01]) and not _egaux([0.01], [0.01, 0.02])
+               and _egaux("2027-03-01", "2027-03-01") and not _egaux("2027-03-01", "2027-03-02")))
+    ok.append(("texte d'agent neutralisé", _propre("[a](https://x.invalid)\n# t") == "\\[a\\](https:\\/\\/x.invalid) \\# t"))
+    # Dossier et contre-passe : la citation d'un fait absent est refusée ; la passe est liée à l'empreinte et ses relectures sont comparées.
+    prop = {"cle": "A", "jambe": "systematique", "entree": 50.0, "stop": 48.0, "invalidation": "i", "these": "t [F2]", "contre_these": "c"}
+    dos = controle_dossier({"schema": SCHEMA_DOSSIER, "proposition": prop, "faits": []},
+                           {"maintenant": dt.datetime(2026, 12, 4, 17, 0, tzinfo=dt.timezone.utc)}, DEFAUTS_POCHE)
+    ok.append(("dossier : citer un fait absent est refusé", [x["code"] for x in dos["erreurs"]] == ["CITATION_INCONNUE"]))
+    emp = "a" * 64
+    cp = {"schema": SCHEMA_CONTRE_PASSE, "dossier_empreinte": emp, "objections": [{"gravite": "FAIBLE", "texte": "x"}, {"gravite": "MOYENNE", "texte": "y"}],
+          "verifications": [{"fait": "prochains_resultats", "statut": "CONFIRME", "valeur_lue": "2027-03-02", "url": "https://exemple.invalid/r"}],
+          "recommandation": "MAINTENIR", "motif": "m"}
+    att = {"prochains_resultats": ("date", "2027-03-01")}
+    r1 = controle_contre_passe(cp, emp, att)
+    ok.append(("contre-passe : une date relue différente contredit « CONFIRME »", r1["bien_formee"] and [x["code"] for x in r1["avis"]] == ["FAIT_CONTESTE"]))
+    cp["verifications"][0]["valeur_lue"] = "2027-03-01"
+    ok.append(("contre-passe : la même date relue est confirmée", controle_contre_passe(cp, emp, att)["avis"] == []))
+    ok.append(("contre-passe : liée à son dossier par l'empreinte", [x["code"] for x in controle_contre_passe(cp, "b" * 64, att)["erreurs"]] == ["CONTRE_PASSE_PERIMEE"]))
+    cp["recommandation"] = "ABANDONNER"
+    ok.append(("contre-passe : ABANDONNER bloque", [x["code"] for x in controle_contre_passe(cp, emp, att)["avis"]] == ["CONTRE_PASSE_ABANDON"]))
+    # Critères d'entrée en Phase 4 : 20 signaux, aucun dossier sans invalidation (un dossier au moins), aucune violation.
+    e2 = etat_vide(p)
+    e2["processus"]["compteurs"].update(signaux=20, dossiers=5)
+    ok.append(("critères Phase 4 : remplis à 20 signaux", indicateurs_processus(e2)["porte"]["ok"] is True))
+    e2["processus"]["compteurs"]["signaux"] = 19
+    ok.append(("critères Phase 4 : 19 signaux ne suffisent pas", indicateurs_processus(e2)["porte"]["signaux"]["ok"] is False))
+    e2["processus"]["compteurs"].update(signaux=20, sans_invalidation=1)
+    ok.append(("critères Phase 4 : une invalidation manquante les ferme", indicateurs_processus(e2)["porte"]["invalidation"]["ok"] is False))
     return {"ok": all(x for _, x in ok), "controles": ok, "version": VERSION}
 
 
@@ -2409,11 +3252,27 @@ def _arguments(argv):
     a.add_argument("--collecte", required=True)
     a.add_argument("--proposition", required=True)
     a.add_argument("--sortie", required=True)
+    a = sp.add_parser("verifier-faits")
+    commun(a, etat=False)
+    a.add_argument("--collecte", required=True)
+    a.add_argument("--sortie", required=True)
+    a = sp.add_parser("verifier-proposition")
+    commun(a)
+    a.add_argument("--collecte", required=True)
+    a.add_argument("--dossier", required=True)
+    a.add_argument("--contre-passe", help="sans elle : contrôle du dossier seul (empreinte à lier, contre-passe à produire)")
+    a.add_argument("--sortie", required=True)
+    a = sp.add_parser("gabarit-contre-passe")
+    commun(a)
+    a.add_argument("--collecte", required=True)
+    a.add_argument("--dossier", required=True)
+    a.add_argument("--sortie", required=True)
     a = sp.add_parser("enregistrer-proposition")
     commun(a)
     a.add_argument("--sauvegardes", help="liste des états précédents (N−1), utilisée si l'état courant est illisible")
     a.add_argument("--collecte", required=True)
-    a.add_argument("--proposition", required=True)
+    a.add_argument("--dossier", required=True)
+    a.add_argument("--contre-passe", help="obligatoire pour enregistrer : sans elle, la tentative est refusée et journalisée")
     a.add_argument("--sortie", required=True)
     a = sp.add_parser("evaluer")
     commun(a)
@@ -2464,16 +3323,62 @@ def _commande_evaluer(x, p) -> int:
     return 6 if m["mode"].startswith("BLOQUE") else 0
 
 
+def _ecrire_texte(dossier, nom, texte) -> None:
+    os.makedirs(dossier, exist_ok=True)
+    with open(os.path.join(dossier, nom), "w", encoding="utf-8") as f:
+        f.write(texte + "\n")
+
+
+def _resume_verification(r: dict) -> dict:
+    return {"etape": r["etape"], "issue": r["issue"], "enregistrable": r["enregistrable"], "cle": r["cle"],
+            "erreurs": [f"{x['etape']}:{x['code']}" for x in r["erreurs"]], "avertissements": [x["code"] for x in r["avertissements"]],
+            "empreinte_dossier": r["empreinte_dossier"], "seance": r["seance"]}
+
+
+def _commande_verifier_faits(x, p) -> int:
+    r = verifier_faits(p, _lire(x.collecte))
+    _sortie_json(x.sortie, "faits.json", r)
+    print(json.dumps({"ok": r["ok"], "refus": [{k: z[k] for k in ("cle", "champ", "codes")} for z in r["refus"]],
+                      "a_documenter": r["a_documenter"]}, ensure_ascii=False))
+    return 0 if r["ok"] else 1
+
+
+def _commande_verifier_proposition(x, p, etat) -> int:
+    dossier, cp = _lire(x.dossier), _lire(x.contre_passe)
+    r = traiter_dossier(p, etat, _lire(x.collecte), dossier, cp)
+    _sortie_json(x.sortie, "verification.json", r)
+    _ecrire_texte(x.sortie, "dossier.md", rendre_dossier(p, r, dossier, cp))
+    print(json.dumps(_resume_verification(r), ensure_ascii=False))
+    return 0 if r["issue"] in ("ENREGISTRABLE", "A_COMPLETER") else 1
+
+
+def _commande_gabarit(x, p, etat) -> int:
+    try:
+        g = gabarit_contre_passe(p, etat, _lire(x.collecte), _lire(x.dossier))
+    except ValueError as e:
+        print(json.dumps({"refus": str(e)}, ensure_ascii=False))
+        return 1
+    _sortie_json(x.sortie, "contre_passe_consignes.json", g["consignes"])
+    _sortie_json(x.sortie, "contre_passe_gabarit.json", g["gabarit"])
+    print(json.dumps({"empreinte_dossier": g["gabarit"]["dossier_empreinte"], "a_relire": [z["fait"] for z in g["consignes"]["a_relire"]]},
+                     ensure_ascii=False))
+    return 0
+
+
 def _commande_enregistrer(x, p) -> int:
-    res = enregistrer(p, _lire(x.etat), _lire(x.collecte), _lire(x.proposition), _lire(x.sauvegardes) or [])
-    val = res["validation"]
-    _sortie_json(x.sortie, "validation.json", val)
+    dossier, cp = _lire(x.dossier), _lire(x.contre_passe)
+    res = enregistrer_dossier(p, _lire(x.etat), _lire(x.collecte), dossier, cp, _lire(x.sauvegardes) or [])
+    v = res["verification"]
+    _sortie_json(x.sortie, "verification.json", v)
+    _ecrire_texte(x.sortie, "dossier.md", rendre_dossier(p, v, dossier, cp))
     if res["etat_modifie"]:
         _ecrire_etat(x.sortie, res)
-    print(json.dumps({"valide": val["valide"], "enregistree": res["enregistree"] is not None, "id": val["id"],
-                      "rejets": [z["code"] for z in val["rejets"]], "avertissements": [z["code"] for z in val["avertissements"]],
-                      "etat_modifie": res["etat_modifie"], "empreinte_etat": res["etat"]["empreinte"]}, ensure_ascii=False))
-    return 0 if val["valide"] else 1
+    if res["enregistree"]:
+        _sortie_json(x.sortie, "notification_proposition.json", notification_proposition(res["enregistree"]))
+    print(json.dumps({**_resume_verification(v), "enregistree": res["enregistree"] is not None,
+                      "id": res["enregistree"]["id"] if res["enregistree"] else None, "etat_modifie": res["etat_modifie"],
+                      "empreinte_etat": res["etat"]["empreinte"]}, ensure_ascii=False))
+    return 0 if res["enregistree"] else 1
 
 
 def _commande_decision(x, p) -> int:
@@ -2520,17 +3425,22 @@ def _executer(x) -> int:
         print(json.dumps({"empreinte_etat": e["empreinte"], "capital": e["capital"]["cash"],
                           "derniere_seance": e["derniere_seance"]}, ensure_ascii=False))
         return 0
-    if x.cmd in ("evaluer", "enregistrer-proposition", "decision"):
+    if x.cmd in ("evaluer", "enregistrer-proposition", "decision", "verifier-faits"):
         # L'état est vérifié par la fonction métier : un état illisible bascule sur la sauvegarde N−1 (origine_etat).
         p, _ = _preparer(x, avec_etat=False)
         return {"evaluer": _commande_evaluer, "enregistrer-proposition": _commande_enregistrer,
-                "decision": _commande_decision}[x.cmd](x, p)
+                "decision": _commande_decision, "verifier-faits": _commande_verifier_faits}[x.cmd](x, p)
     p, etat = _preparer(x)
+    if x.cmd == "verifier-proposition":
+        return _commande_verifier_proposition(x, p, etat)
+    if x.cmd == "gabarit-contre-passe":
+        return _commande_gabarit(x, p, etat)
     collecte = _lire(x.collecte)
     if x.cmd == "scan":
         r = scan(p, etat, collecte)
         _sortie_json(x.sortie, "scan.json", r)
-        print(json.dumps({"candidats": r["candidats"], "a_recouper": r["a_recouper"], "niveau_disjoncteur": r["niveau_disjoncteur"],
+        print(json.dumps({"candidats": r["candidats"], "a_recouper": r["a_recouper"], "a_documenter": r["a_documenter"],
+                          "faits_refus": len(r["faits_refus"]), "niveau_disjoncteur": r["niveau_disjoncteur"],
                           "verdicts": {k: v["verdict"] for k, v in r["verdicts"].items()}}, ensure_ascii=False))
         return 0
     ctx = contexte_depuis_collecte(collecte, p)
@@ -2555,7 +3465,7 @@ def main(argv=None) -> int:
     except ErreurParams as e:
         print(json.dumps({"erreur": str(e)}, ensure_ascii=False))
         return 2
-    except (ValueError, OSError) as e:      # JSON illisible, fichier absent, horodatage manquant ou mal formé
+    except (ValueError, OSError, RecursionError) as e:      # JSON illisible ou trop imbriqué, fichier absent, horodatage mal formé
         print(json.dumps({"erreur": f"entrée illisible ou invalide : {e}"}, ensure_ascii=False))
         return 5
 

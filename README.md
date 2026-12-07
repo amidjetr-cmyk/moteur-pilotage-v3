@@ -24,7 +24,7 @@ python3 -I moteur_v3.py controle-bloc --fichier sortie/etat.json --h <h>  # cont
 - Une seule sauvegarde (N−1). Un état antérieur à rc5 est converti au chargement, sans être invalidé.
 - `executer` refuse des paramètres dont l'empreinte diffère de celle annoncée par le prompt.
 
-## Poche offensive (prototype, phases 1 et 2 : simulation seulement)
+## Poche offensive (prototype, phases 1 à 3 : simulation seulement)
 
 `poche_offensive.py` est la brique de calcul d'une poche satellite **offensive** : long seul, sans levier ni dérivés, 2 à 12 semaines, décisions sur clôtures quotidiennes. Comme le reste du dépôt, elle ne passe aucun ordre. Le mode `reel` est refusé tant que la confirmation des exécutions réelles (Phase 5) n'existe pas : tout ce qui est décrit ici est une **simulation**.
 
@@ -35,7 +35,10 @@ python3 -I poche_offensive.py selftest
 python3 -I poche_offensive.py etat-initial --params params.json --empreinte-params <empreinte du prompt> --empreinte-coeur <sha256 de moteur_v3.py> [--seance AAAA-MM-JJ] --sortie sortie
 python3 -I poche_offensive.py scan --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json --collecte collecte.json --sortie sortie
 python3 -I poche_offensive.py valider-proposition --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json --collecte collecte.json --proposition proposition.json --sortie sortie
-python3 -I poche_offensive.py enregistrer-proposition --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json --collecte collecte.json --proposition proposition.json --sortie sortie
+python3 -I poche_offensive.py verifier-faits --params params.json --empreinte-params <…> --empreinte-coeur <…> --collecte collecte.json --sortie sortie
+python3 -I poche_offensive.py verifier-proposition --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json --collecte collecte.json --dossier dossier.json [--contre-passe contre_passe.json] --sortie sortie
+python3 -I poche_offensive.py gabarit-contre-passe --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json --collecte collecte.json --dossier dossier.json --sortie sortie
+python3 -I poche_offensive.py enregistrer-proposition --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json [--sauvegardes sortie/sauvegardes_poche.json] --collecte collecte.json --dossier dossier.json --contre-passe contre_passe.json --sortie sortie
 python3 -I poche_offensive.py evaluer --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json [--sauvegardes sortie/sauvegardes_poche.json] --collecte collecte.json --sortie sortie
 python3 -I poche_offensive.py decision --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json --type VERSEMENT --date AAAA-MM-JJ --montant 500 --motif "…" --sortie sortie
 ```
@@ -56,13 +59,31 @@ python3 -I poche_offensive.py decision --params params.json --empreinte-params <
 - **Évènements.** Identifiants déterministes (séance, type, ligne, détail) : relancer ne notifie jamais deux fois. Un évènement créé par un rattrapage est remis même si sa séance est plus ancienne que la fenêtre d'envoi du cœur (5 jours), et daté. Notifiés : entrée exécutée ou annulée, sortie planifiée, position clôturée, freins, blocage de données, revue des 12 mois. Les textes sont produits par le code : push de moins de 200 caractères, sans montant en euros.
 - **Sorties** : `etat_poche.json` et `sauvegardes_poche.json` (N−1, ASCII scellé), `resultat_poche.json`, `notifications_poche.json`, `kpi.json`, `ordres.json` (instantané des ordres à avoir chez le courtier à l'ouverture suivante), `scan.json`, `rapport_poche.md` (en français). Un état illisible bascule sur la première sauvegarde intègre (`origine_etat`) ; sans sauvegarde intègre, refus (code 4).
 - **Mesure.** L'espérance en R est donnée **avec son erreur-type** (σ ≈ 1,5 R : ±0,27 R à 30 trades, ±0,15 R à 100) ; tant que |t| < 2, le rapport écrit que le signe n'est pas établi. Comparaison à l'indice de référence (`indice_reference`, requis dans les paramètres) : rendements chaînés sur des points hebdomadaires (Dietz modifié, versements neutralisés, prix hors dividendes des deux côtés, cash inactif compris) ; une revue est déclenchée à chaque échéance de 12 mois (12, 24 puis 36 mois : l'historique garde 160 points hebdomadaires) si la poche est sous l'indice.
-- **`enregistrer-proposition`** valide puis retient la proposition (elle compte alors dans les limites de lignes, de thème et de risque). **`decision`** journalise les décisions humaines : versement ou retrait, levée de gel, de suspension ou d'arrêt (motif obligatoire), violation de contrainte, abandon d'une proposition, sortie planifiée. Une décision refusée laisse l'état intact.
+- **`enregistrer-proposition`** retient la proposition (elle compte alors dans les limites de lignes, de thème et de risque) ; depuis la Phase 3 elle exige un dossier et sa contre-passe (voir plus bas). **`decision`** journalise les décisions humaines : versement ou retrait, levée de gel, de suspension ou d'arrêt (motif obligatoire), violation de contrainte, abandon d'une proposition, sortie planifiée. Une décision refusée laisse l'état intact.
 - **Codes de sortie** : 0 succès, 1 refus métier, 2 paramètres refusés ou mode non géré, 3 empreinte du cœur refusée, 4 état refusé, 5 entrée illisible, 6 données bloquantes (`evaluer` : l'état n'a pas avancé, le rapport est produit).
-- **Schéma d'état 0.2.0.** Les états de Phase 1 (0.1.x, issus des seuls tests) sont refusés : en créer un nouveau avec `etat-initial`. Une montée de version mineure invalide les états antérieurs, volontairement.
+- **Schéma d'état.** Une montée de version mineure invalide les états antérieurs, volontairement (aucun état de production n'existe encore) : en créer un nouveau avec `etat-initial`.
+
+### Phase 3 : contrat de l'agent
+
+Le contrat complet, à donner à l'agent, est dans [`CONTRAT_AGENT.md`](CONTRAT_AGENT.md). Le code en fait un contrat **vérifiable** : des sorties JSON strictes, des refus codés, un journal de ce que l'agent a produit.
+
+- **Faits sourcés, « non fourni » plutôt qu'inventer.** Chaque fait de la collecte est une enveloppe `{valeur, source, url, date_obs, extrait}` ou la mention `"non fourni"`. Le code contrôle la forme, le lien (https, nom de domaine, liste de domaines autorisés facultative ; il n'est jamais ouvert), la date et la fraîcheur par champ (14, 180 et 5 jours par défaut). Un fait refusé vaut un fait absent : la ligne reste `NO_TRADE`, le refus reste visible (`verifier-faits`, `scan`). `a_documenter` désigne les actions dont **seuls les faits manquent** : les recherches utiles du jour.
+- **Dossier de proposition.** `{schema, proposition, faits}` : jusqu'à 8 faits `F1…`, cités dans la thèse, la contre-thèse et l'invalidation (`[F1]`). Les `sources` de la proposition sont déduites des faits cités, l'agent ne les fournit pas. Le moteur de la Phase 1 valide ensuite la proposition : l'agent ne remet ni taille ni objectif.
+- **Contre-passe.** `gabarit-contre-passe` produit des consignes (la proposition et ce qu'il faut relire, sans les valeurs déclarées des faits chiffrés ni les extraits) et un gabarit à remplir par une instance séparée : 2 à 6 objections graduées, une relecture par fait, une recommandation `MAINTENIR` ou `ABANDONNER`. Elle est **liée au dossier exact par une empreinte** (proposition, faits, séance, faits de la cascade) : toute modification du dossier la périme. Le code **compare** les valeurs relues aux valeurs déclarées pour les faits chiffrés (dates, mouvements) au lieu de croire le statut annoncé. La contre-passe ne peut que **bloquer** : jamais débloquer, jamais toucher aux niveaux.
+- **Issues** : `A_COMPLETER`, `ENREGISTRABLE`, `ENREGISTREE`, `REJETEE_CONTRAT`, `REJETEE_MOTEUR`, `BLOQUEE_CONTRE_PASSE`. Refus de contrat avant refus du moteur, avant blocage par la passe. **Une seule chance par ligne et par séance après un blocage** : ni autre dossier, ni autre contre-passe (la passe ne se rejoue pas jusqu'à l'avis voulu) ; seule la resoumission strictement identique est reçue, sans être recomptée.
+- **`verifier-proposition`** (sur le modèle de `verifier-rapport`) contrôle sans rien écrire dans l'état : dossier seul (`A_COMPLETER`) ou dossier et contre-passe (`ENREGISTRABLE`). Elle écrit `verification.json` et `dossier.md`, que le code compose entièrement : le texte de l'agent y est cité, neutralisé (une ligne, Markdown échappé, liens non cliquables) et présenté comme non vérifié. **`enregistrer-proposition`** est le seul chemin d'enregistrement, et journalise **toute** tentative, rejets compris.
+- **Journal de processus** (`processus` dans l'état, schéma 0.3.0) : jours scannés, signaux `LONG_OK` (une fois par séance, écriture seule), dossiers soumis et issue de chacun, passes produites, **part des passes qui ont changé la décision**, accord de la relecture des faits. Les compteurs ne sont jamais purgés ; les 60 derniers signaux et tentatives sont gardés en détail. `porte` mesure les critères d'entrée en Phase 4 (0 violation, 100 % des dossiers avec une invalidation valide, au moins 20 signaux) : **une mesure, pas une décision**.
+- Codes de sortie des nouvelles commandes : 0 si le contrôle réussit (ou si la proposition est enregistrée), 1 pour un refus métier, 2 à 6 comme ci-dessus. `enregistrer-proposition` ne sort en 0 que si la proposition est retenue.
 
 ### Ce que ces phases ne prouvent pas
 
 Aucune espérance positive n'est établie : la simulation exécute toujours à l'ouverture (pas de remplissage partiel, pas de glissement au-delà du spread modélisé), et l'avantage d'une stratégie ne se juge pas avant plusieurs dizaines de trades. La jambe discrétionnaire ne se teste pas statistiquement ; son garde-fou est le plancher de R. La collecte des séries et la boucle de recherche de l'agent viennent ensuite.
+
+La Phase 3 ne prouve pas non plus que :
+
+- **un fait est vrai** : le code contrôle la forme, la date, la fraîcheur et le lien, jamais le contenu de la source (aucun accès réseau) ; il compare, pour les faits chiffrés, ce que la relecture a lu à ce que l'agent a déclaré, mais ne compare pas le **texte** d'un fait de dossier ;
+- **la contre-passe est séparée** : « séparée » est une procédure imposée à l'agent (`CONTRAT_AGENT.md`), pas une propriété que le code peut établir. L'empreinte prouve que la passe porte sur ce dossier exact, pas qu'elle est indépendante ; le code compte seulement combien de fois elle change la décision ;
+- **un signal manqué n'a pas existé** : un rattrapage ne journalise que le signal de la séance cible.
 
 Les tests de la poche sont **synthétiques** (graines fixes, aucune donnée personnelle), publics, et passent sur Python 3.10 à 3.13 :
 
