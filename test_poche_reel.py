@@ -18,6 +18,7 @@ import copy
 import datetime as dt
 import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -197,6 +198,13 @@ class TestParamsReel(unittest.TestCase):
     def test_cles_inconnues(self):
         self.assertErreur(self.erreurs(reel__extra=1), "reel.extra : clé inconnue")
         self.assertErreur(self.erreurs(reel__decision__extra=1), "reel.decision.extra : clé inconnue")
+        for libre in ("commentaire", "note", "auteur", "signature"):
+            self.assertErreur(self.erreurs(**{f"reel__decision__{libre}": "x"}), f"reel.decision.{libre} : clé inconnue")
+
+    def test_ensembles_fermes_du_verrou(self):
+        """Ce que le verrou accepte est une liste fermée : un verdict ou une clé de plus changerait la porte, il faut alors le dire ici."""
+        self.assertEqual(po.VERDICTS_RETROTEST, ("REJETEE", "NON_CONCLUANT", "NON_REJETEE"))
+        self.assertEqual(po.CLES_DECISION_REEL, {"date", "texte", "etat_papier", "retrotest"})
 
     def test_palier(self):
         for bon in (1, 2, 3):
@@ -291,6 +299,17 @@ def position_reelle(**kw):
     return T.position("A", **base)
 
 
+def position_de(cle, **kw):
+    """Comme position_reelle, pour la valeur `cle` (plusieurs positions dans un même état)."""
+    base = dict(entree=100.0, stop=95.0, unites=10, stop_natif=95.0, stop_natif_alerte=None, a_confirmer=[])
+    base.update(kw)
+    return T.position(cle, **base)
+
+
+def sortie_a_confirmer(unites, prix=95.0, raison="STOP", seance="2026-12-08"):
+    return {"seance": seance, "raison": raison, "unites": unites, "prix": prix}
+
+
 class TestEtatReel(unittest.TestCase):
     def ko(self, etat, fragment):
         v = po.verifier_etat(etat)
@@ -343,6 +362,15 @@ class TestEtatReel(unittest.TestCase):
             del e["reel"][cle]
             self.ko(po.sceller(e), "reel : champs origine, palier")
         self.ko(etat_modifie(reel=[]), "reel : champs origine, palier")
+
+    def test_chaque_champ_d_origine_est_exige(self):
+        exiges = ("date", "seance", "decision_empreinte", "texte", "etat_papier", "retrotest", "verdict", "coeur", "poche_offensive", "jours_papier")
+        self.assertEqual(po.CHAMPS_ORIGINE, exiges)
+        for cle in exiges:
+            e = copy.deepcopy(etat_reel())
+            del e["reel"]["origine"][cle]
+            with self.subTest(cle=cle):
+                self.ko(po.sceller(e), "reel.origine : champs")
 
     def test_champs_invalides_de_la_section_reel(self):
         cas = [
@@ -417,7 +445,7 @@ class TestEtatReel(unittest.TestCase):
                      [{"seance": "2026-12-08", "raison": "TP1", "unites": 1.5, "prix": 110.0}],
                      [{"seance": "2026-12-08", "raison": "TP1", "unites": True, "prix": 110.0}],
                      [{"seance": "2026-12-08", "raison": "TP1", "unites": 4, "prix": "x"}],
-                     [{"seance": "2026-12-08", "raison": "TP1", "unites": 4}], [sig, 3]]
+                     [{"seance": "2026-12-08", "raison": "TP1", "unites": 4}], [sig, 3], {}, "", None, {"seance": "2026-12-08"}]
         for liste in mauvaises:
             with self.subTest(liste=liste):
                 self.ko(T.avec_positions(etat_reel(), position_reelle(unites=6, a_confirmer=liste)), "sorties à confirmer : liste d'objets")
@@ -486,6 +514,12 @@ class TestCoherenceParametresEtat(unittest.TestCase):
         self.assertIn("reel.decision différente de celle du passage au réel", e[0])
         for cle, valeur in (("date", "2026-12-05"), ("etat_papier", "c" * 64), ("retrotest", "c" * 64)):
             self.assertEqual(len(po.controle_coherence(params_reel(**{f"reel__decision__{cle}": valeur}), etat_reel())), 1, cle)
+
+    def test_une_decision_qui_n_est_pas_un_objet_est_une_incoherence(self):
+        for faux in (None, "texte", [], 3):
+            e = po.controle_coherence(params_reel(reel__decision=faux), etat_reel())
+            self.assertEqual(len(e), 1, faux)
+            self.assertIn("reel.decision différente de celle du passage au réel", e[0])
 
     def test_evaluer_et_decider_refusent_une_incoherence(self):
         for p, etat in ((T.PARAMS, etat_reel()), (PARAMS_REEL, po.etat_vide(T.PARAMS)), (params_reel(reel__palier=2), etat_reel())):
@@ -559,6 +593,9 @@ class TestRejeuReel(unittest.TestCase):
         self.assertEqual((etat["positions"][PID]["unites"], etat["positions"][PID]["sessions"]), (23, 1))
         r2 = evaluer(etat, SERIES_CYCLE, J[1])                                                 # j2 : objectif touché, vente SIGNALÉE (pas exécutée)
         self.assertEqual(T.types(r2), ["TP1_ATTEINT", "SORTIE_A_CONFIRMER", "STOP_A_RELEVER"])
+        ev = next(e for e in r2["evenements"] if e["type"] == "SORTIE_A_CONFIRMER")
+        self.assertEqual(ev["donnees"], {"id": PID, "raison": "TP1", "unites": 11, "prix": round(TP1, 6)})
+        self.assertEqual(ev["detail"], "TP1 : 11 titre(s) à vendre (prix attendu 88,70 €)")
         etat = r2["etat"]
         pos = etat["positions"][PID]
         self.assertEqual((pos["unites"], po.unites_detenues(pos), pos["tp1_pris"]), (12, 23, True))
@@ -642,6 +679,10 @@ class TestRejeuReel(unittest.TestCase):
         self.assertEqual(T.types(res), ["STOP_TOUCHE", "SORTIE_A_CONFIRMER"])
         self.assertEqual(res["etat"]["violations"], [])
         self.assertEqual(res["etat"]["positions"][PID]["a_confirmer"][0]["unites"], 23)
+        suite = T.scenario([(0.10, 0.60, -1.30, -0.90), (-1.0, -0.9, -1.2, -1.1)])
+        res = evaluer(res["etat"], suite, J[1])                                                 # la sortie est signalée depuis la séance d'entrée :
+        self.assertEqual(T.types(res), ["CONFIRMATION_ATTENDUE"])                               # la position n'était en place au début d'aucune séance
+        self.assertEqual((res["etat"]["violations"], res["etat"]["positions"][PID]["stop_natif_alerte"]), ([], None))
 
     def test_stop_natif_sous_le_stop_requis_est_une_alerte_pas_une_violation(self):
         etat = position_ouverte()
@@ -671,6 +712,19 @@ class TestRejeuReel(unittest.TestCase):
             res = evaluer(etat, SERIES_CYCLE, J[2])
             self.assertEqual(res["etat"]["positions"][PID]["stop"], STOP_J2)
             self.assertEqual("STOP_A_RELEVER" in T.types(res), alerte, ecart)
+        frontiere = STOP_J2 * (1 - po.TOLERANCE_PRIX_PCT)                                          # pile à la limite : pas d'alerte ; au-dessous, oui
+        for natif, alerte in ((frontiere, False), (math.nextafter(frontiere, 0.0), True), (math.nextafter(frontiere, 1e9), False)):
+            etat = T.reseller(base, **{f"positions__{PID}__stop_natif": natif})
+            self.assertEqual("STOP_A_RELEVER" in T.types(evaluer(etat, SERIES_CYCLE, J[2])), alerte, natif)
+
+    def test_aucune_alerte_de_stop_a_relever_quand_plus_rien_n_est_en_place(self):
+        etat = T.reseller(position_ouverte(), **{f"positions__{PID}__stop_natif": 80.0})        # stop natif très au-dessous du stop requis (83,22)
+        r1 = evaluer(etat, SERIES_STOP, J[0])
+        self.assertEqual(T.types(r1), ["STOP_A_RELEVER"])                                       # des titres sont en place : l'alerte est due
+        r2 = evaluer(r1["etat"], SERIES_STOP, J[1])                                             # stop touché : tous les titres sont à vendre
+        self.assertEqual(T.types(r2), ["STOP_TOUCHE", "SORTIE_A_CONFIRMER"])
+        self.assertEqual((r2["etat"]["positions"][PID]["unites"], r2["etat"]["violations"]), (0, []))
+        self.assertEqual(r2["indicateurs"]["reel"]["stops_natifs"], {"absents": 0, "en_retard": 0})
 
     def test_sorties_signalees_restent_a_confirmer_a_chaque_seance(self):
         etat = position_ouverte()
@@ -769,6 +823,33 @@ class TestRejeuReel(unittest.TestCase):
         res = evaluer(etat, SERIES_CYCLE, J[1])
         self.assertAlmostEqual(res["etat"]["reel"]["palier"]["dd_max"], 0.1, places=6)
         self.assertLess(po.drawdown_poche(res["etat"]), 0.1)
+
+    def test_le_drawdown_du_palier_ne_compte_que_depuis_le_palier(self):
+        """`stats.dd_max` est le pire creux de toute la vie de la poche ; celui du palier ne repart de zéro qu'au changement de palier."""
+        etat = T.reseller(ETAT_PROP, stats__dd_max=0.2, stats__dd_max_date="2026-10-01", capital__cash=9800.0)
+        res = evaluer(etat, SERIES_CYCLE, J[0])
+        self.assertAlmostEqual(res["etat"]["reel"]["palier"]["dd_max"], 0.02, places=6)
+        self.assertEqual((res["etat"]["stats"]["dd_max"], res["etat"]["stats"]["dd_max_date"]), (0.2, "2026-10-01"))
+
+    def test_une_proposition_freinee_des_le_debut_de_la_seance_n_est_pas_rappelee(self):
+        for modifs, raison in (({"arret__actif": True, "arret__motifs": ["essai"], "arret__depuis": "2026-12-01"}, "ARRET_POCHE"),
+                               ({"disjoncteur__niveau": "GEL", "disjoncteur__depuis": "2026-12-01"}, "GEL_POCHE")):
+            res = evaluer(T.reseller(ETAT_PROP, **modifs), SERIES_CYCLE, J[0])
+            self.assertEqual(T.types(res), ["ENTREE_ANNULEE"], raison)                          # ni rappel d'achat, ni ordre à passer
+            self.assertEqual(res["evenements"][0]["detail"], "ANNULEE_FREIN_" + raison)
+            self.assertEqual((res["etat"]["propositions"], res["ordres"]["achats"]), ({}, []))
+
+    def test_l_historique_de_la_poche_commence_au_depart_puis_suit_les_fins_de_semaine(self):
+        series = T.scenario(T.LIGNES_CYCLE + [(2.0, 2.2, 1.9, 2.1)] * 2)
+
+        def indice(d):
+            return next(b for b in series["IDX"]["barres"] if b[0] == d.isoformat())[4]
+        etat, res = derouler_reel(ETAT_PROP, series, J[:5])                                      # proposition jamais confirmée : la poche reste en cash
+        self.assertEqual(etat["historique"], [{"d": "2026-12-04", "eq": 10000.0, "verse": 0.0, "idx": indice(T.FIN)},
+                                               {"d": "2026-12-11", "eq": 10000.0, "verse": 0.0, "idx": indice(J[4])}])
+        self.assertEqual(len(res[3]["etat"]["historique"]), 1)                                   # jeudi : seul le point de départ
+        perf = res[4]["indicateurs"]["performance"]
+        self.assertEqual((perf["disponible"], perf["depuis"], perf["jusqu_au"], perf["points"]), (True, "2026-12-04", "2026-12-11", 2))
 
     def test_deux_violations_dans_le_mois_arretent_la_poche(self):
         etat, _ = decider(position_ouverte(stop_natif=None), "VIOLATION", J[0], code="AUTRE", detail="essai")
@@ -1069,7 +1150,9 @@ class TestConfirmerVente(unittest.TestCase):
         self.assertEqual(etat["positions"][PID]["derniere_raison"], "STOP")
         attendu = (11 * round(TP1, 6) + 4 * sigs[1]["prix"]) / 15
         self.assertAlmostEqual(etat["reel"]["execution"]["sorties"]["somme_ecart_r"], (attendu - 86.0) / R_UNIT, places=5)
-        etat, _ = self.vente(etat, 8, 86.0, date=J[3])
+        etat, _ = self.vente(etat, 7, 86.0, date=J[3])
+        self.assertEqual((po.unites_detenues(etat["positions"][PID]), etat["journal"]), (1, []))        # un titre reste détenu : pas de clôture
+        etat, _ = self.vente(etat, 1, 86.0, date=J[3])
         self.assertEqual(etat["positions"], {})
         self.assertEqual(etat["compteurs"]["n"], 1)
 
@@ -1777,6 +1860,7 @@ class TestPassageReel(unittest.TestCase):
 
     def test_rapport_de_retrotest_invalide(self):
         cas = [None, [], "x", {}, rapport_retrotest(schema="autre"), rapport_retrotest(verdict="VALIDEE"), rapport_retrotest(verdict=None),
+               rapport_retrotest(verdict="PROMETTEUR"), rapport_retrotest(verdict="non_rejetee"), rapport_retrotest(verdict="NON_REJETEE "),
                rapport_retrotest(empreintes=None), rapport_retrotest(conditions=[]), {**rapport_retrotest(), "verdict": "REJETEE"}]
         for rapport in cas:
             p = parametres_du_passage(self.papier, rapport if rapport is not None else {})
@@ -1902,6 +1986,7 @@ class TestRapportReel(unittest.TestCase):
     def test_proposition_a_confirmer(self):
         res = evaluer(ETAT_PROP, SERIES_CYCLE, J[0])
         r = po.rapport(PARAMS_REEL, res)
+        self.assertNotIn("Porte du papier", r)                                                    # la porte du papier est derrière : seul le papier l'affiche
         contient(self, r, "**Poche offensive — RÉEL (palier 1)** · séance du 07/12/2026 · mode OFFICIEL · run n° 2",
                  "*Ce programme ne passe aucun ordre : vous passez les ordres chez le courtier et vous les confirmez. Le rapport ne décrit que "
                  "ce que vous avez confirmé.*",
@@ -1999,6 +2084,66 @@ class TestRapportReel(unittest.TestCase):
                     self.assertNotIn("€", n["push"])
 
 
+class TestIndicateursReel(unittest.TestCase):
+    """Les mesures du réel sur un état construit à la main, chaque chiffre vérifié à part (des mesures, jamais des jugements)."""
+
+    def setUp(self):
+        base, _ = decider(etat_reel(), "VERSEMENT", J[0], montant=1500.0)                         # 10 000 € de départ + 1 500 € versés
+        limite = 100.0 * (1 - po.TOLERANCE_PRIX_PCT)
+        positions = (
+            position_de("A", unites=10, dernier=101.37, stop_natif=None),                                            # en place, stop natif absent
+            position_de("B", unites=5, dernier=99.12, stop_natif=90.0),                                              # en place, stop natif trop bas
+            position_de("C", unites=0, dernier=94.5, stop_natif=None, a_confirmer=[sortie_a_confirmer(3), sortie_a_confirmer(2, 94.0)]),  # tout est signalé
+            position_de("D", entree=110.0, stop=100.0, unites=4, dernier=110.0, stop_natif=limite),                  # pile à la tolérance : pas en retard
+            position_de("E", entree=110.0, stop=100.0, unites=4, dernier=110.0, stop_natif=99.95),                   # dans la tolérance
+            position_de("F", unites=6, dernier=100.0, a_confirmer=[sortie_a_confirmer(4, 96.0)]))                    # stop natif posé, 4 titres à vendre
+        etat = T.avec_positions(copy.deepcopy(base), *positions)
+        self.etat = T.reseller(etat, reel__execution={"entrees": {"n": 4, "somme_ecart_r": 0.8}, "sorties": {"n": 2, "somme_ecart_r": -0.5},
+                                                      "ecarts": []}, reel__sorties_hors_signal=3)
+        self.assertEqual(po.verifier_etat(self.etat), {"ok": True, "erreurs": []})
+        self.valeur = 11500 - (1000 + 500 + 0 + 440 + 440 + 600) + 10 * 101.37 + 5 * 99.12 + 5 * 94.5 + 4 * 110.0 + 4 * 110.0 + 10 * 100.0
+
+    def mesures(self, etat=None, p=None):
+        return po.indicateurs_reel(self.etat if etat is None else etat, p or PARAMS_REEL)
+
+    def test_stops_natifs_seulement_sur_les_titres_en_place(self):
+        self.assertEqual(self.mesures()["stops_natifs"], {"absents": 1, "en_retard": 1})        # A absent, B en retard ; C n'a plus rien en place
+
+    def test_confirmations_attendues_comptent_les_sorties_signalees(self):
+        self.assertEqual(self.mesures()["confirmations_attendues"], {"ventes": 3})              # 3 sorties (ni 9 titres, ni 2 positions)
+
+    def test_ecarts_d_execution_moyens(self):
+        self.assertEqual(self.mesures()["execution"], {"entrees": 4, "ecart_entree_moyen_r": 0.2, "sorties": 2, "ecart_sortie_moyen_r": -0.25,
+                                                        "sorties_hors_signal": 3})
+        etat = T.reseller(self.etat, reel__execution={"entrees": {"n": 3, "somme_ecart_r": 0.6}, "sorties": {"n": 0, "somme_ecart_r": 0.0}, "ecarts": []})
+        self.assertEqual(self.mesures(etat)["execution"], {"entrees": 3, "ecart_entree_moyen_r": 0.2, "sorties": 0, "ecart_sortie_moyen_r": None,
+                                                            "sorties_hors_signal": 3})
+
+    def test_valeur_de_la_poche_et_apports_nets(self):
+        pl = self.mesures()["plafond"]
+        self.assertEqual((pl["eur"], pl["poche_eur"], pl["apports_nets_eur"]), (20000, round(self.valeur, 2), 11500.0))
+        self.assertNotEqual(pl["poche_eur"], round(pl["poche_eur"]))                            # les centimes ne sont pas arrondis à l'euro
+        self.assertAlmostEqual(po.equity(self.etat), self.valeur, places=6)
+
+    def test_plafond_depasse_par_la_valeur_ou_par_les_apports(self):
+        self.assertFalse(self.mesures()["plafond"]["depasse"])                                  # 12 381,80 € de valeur, 11 500 € d'apports, plafond 20 000 €
+        self.assertTrue(self.mesures(p=params_reel(reel__plafond_poche_eur=12000))["plafond"]["depasse"])       # la valeur dépasse
+        self.assertFalse(self.mesures(p=params_reel(reel__plafond_poche_eur=12500))["plafond"]["depasse"])
+        perdu = T.reseller(self.etat, capital__cash=5000.0)                                     # la poche a perdu : valeur 8 861,80 € < apports 11 500 €
+        self.assertLess(po.equity(perdu), 11500.0)
+        self.assertTrue(self.mesures(perdu, params_reel(reel__plafond_poche_eur=11000))["plafond"]["depasse"])    # les apports dépassent encore
+        self.assertFalse(self.mesures(perdu, params_reel(reel__plafond_poche_eur=11500))["plafond"]["depasse"])
+
+    def test_sans_plafond_aucun_depassement(self):
+        sans = {k: v for k, v in PARAMS_REEL.items() if k != "reel"}
+        pl = po.indicateurs_reel(self.etat, sans)["plafond"]
+        self.assertEqual((pl["eur"], pl["depasse"]), (None, False))
+
+    def test_les_indicateurs_du_reel_ne_sont_pas_dans_ceux_du_papier(self):
+        self.assertIn("reel", po.indicateurs(self.etat, PARAMS_REEL, {"disponible": False}, J[0]))
+        self.assertNotIn("reel", po.indicateurs(po.etat_vide(T.PARAMS), T.PARAMS, {"disponible": False}, J[0]))
+
+
 class TestOrdresReel(unittest.TestCase):
     def test_positions_et_confirmations(self):
         res = derouler_reel(position_ouverte(), SERIES_CYCLE, J[:2])[1][-1]
@@ -2028,6 +2173,23 @@ class TestOrdresReel(unittest.TestCase):
         self.assertEqual(res["ordres"]["achats"], [])
         paper = po.evaluer(T.PARAMS, T.etat_a_fin(T.PROP_A), T.collecte_a(J[0], SERIES_CYCLE, tenus=("A",)))
         self.assertEqual(paper["ordres"]["achats"], [])                                              # papier : exécutée à l'ouverture, plus d'ordre
+
+
+    def test_le_papier_ne_filtre_pas_ses_propositions_sur_la_derniere_seance(self):
+        papier = T.reseller(T.etat_a_fin(T.PROP_A), derniere_seance="2026-12-09")                    # la fenêtre (7 et 8 décembre) est passée
+        o = po.ordres_actifs(papier)
+        self.assertEqual([a["id"] for a in o["achats"]], list(papier["propositions"]))
+        self.assertEqual((len(o["achats"]), sorted(o)), (1, ["achats", "positions"]))
+        self.assertEqual(po.ordres_actifs(T.reseller(ETAT_PROP, derniere_seance="2026-12-09"))["achats"], [])      # le réel, lui, les retire
+
+    def test_achats_a_passer_et_a_confirmer_selon_la_fenetre_de_la_proposition(self):
+        for fin, a_passer, a_confirmer in (("2026-12-04", True, False),      # avant la fenêtre : l'ordre se prépare, rien à confirmer
+                                           ("2026-12-07", True, True),       # premier jour
+                                           ("2026-12-08", False, True),      # dernier jour : plus d'ordre pour la suite, un achat de ce jour se confirme encore
+                                           ("2026-12-09", False, False)):    # fenêtre passée
+            o = po.ordres_actifs(T.reseller(ETAT_PROP, derniere_seance=fin))
+            self.assertEqual(([a["id"] for a in o["achats"]], [a["id"] for a in o["a_confirmer"]["achats"]]),
+                             ([PID] if a_passer else [], [PID] if a_confirmer else []), fin)
 
 
 class TestNotificationsReel(unittest.TestCase):
