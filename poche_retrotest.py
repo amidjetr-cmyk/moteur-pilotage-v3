@@ -273,6 +273,11 @@ def longueur_vue(p: dict) -> int:
     return max(LONGUEUR_VUE_MIN, p["signal"]["historique_min"] + 120)
 
 
+def _codes_anomalies(S: dict) -> list:
+    """Codes d'anomalie d'une série, chacun une fois, dans l'ordre où la normalisation de production les rapporte."""
+    return list(dict.fromkeys(a["code"] for a in S["anomalies"]))
+
+
 def preparer_donnees(brut, p: dict, ignorer_resultats: bool = False) -> dict:
     """Séries normalisées une fois, avec la fonction de production : la moindre anomalie est bloquante (fenêtre = toute la série). Une
     ligne avec anomalie est exclue (listée avec ses codes) ; une anomalie sur un indice, ou aucune ligne exploitable, lève
@@ -300,21 +305,18 @@ def preparer_donnees(brut, p: dict, ignorer_resultats: bool = False) -> dict:
     toutes, exclues = {}, {}
     for cle in sorted({ref} | {u["indice"] for u in p["univers"].values() if u.get("indice")}):
         S = normaliser(cle)
-        motifs = [a["code"] for a in S["anomalies"]]
+        motifs = _codes_anomalies(S)
         if S["marche"] != "XPAR":
             motifs.append("MARCHE_DIFFERENT")
         if motifs:
-            raise ErreurRetrotest(6, f"indice {cle} inutilisable : {', '.join(sorted(set(motifs)))}", indice=cle, motifs=motifs)
+            raise ErreurRetrotest(6, f"indice {cle} inutilisable : {', '.join(motifs)}", indice=cle, motifs=motifs)
         toutes[cle] = {"S": S, "pos": {d: i for i, d in enumerate(S["d"])}}
     seances = toutes[ref]["S"]["d"]
     retenues = []
     for cle in sorted(p["univers"]):
         u = p["univers"][cle]
         S = toutes[cle]["S"] if cle in toutes else normaliser(cle)
-        motifs = []
-        for a in S["anomalies"]:
-            if a["code"] not in motifs:
-                motifs.append(a["code"])
+        motifs = _codes_anomalies(S)
         if S["marche"] != u["marche"]:
             motifs.append("MARCHE_DIFFERENT")
         if not S["ajuste_splits"]:
@@ -981,7 +983,8 @@ def lignes_surface(surface: list, n: int) -> list:
     """Lignes de la surface montrées dans le rapport lisible : la production, les n meilleures et les n moins bonnes espérances
     (sans doublon), de la meilleure à la moins bonne. Les combinaisons sans trade ne sont pas classables."""
     classees = sorted((s for s in surface if s["esperance_r"] is not None), key=lambda s: (-s["esperance_r"], s["id"]))
-    choisies = {s["id"]: s for s in classees[:n] + classees[-n:] + [s for s in classees if not s["ecarts"]]}
+    pires = classees[-n:] if n > 0 else []                    # classees[-0:] serait toute la liste
+    choisies = {s["id"]: s for s in classees[:n] + pires + [s for s in classees if not s["ecarts"]]}
     return [s for s in classees if s["id"] in choisies]
 
 

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -140,9 +141,10 @@ class FauxPoche:
     """Remplace poche_offensive dans `simuler` : état et évènements sont scriptés (par date), pour tester la boucle seule —
     ordre des décisions, gel levé après 20 séances, arrêt jamais levé, solde de fin de fenêtre, courbe et exposition."""
 
-    def __init__(self, gels=(), arrets=(), clotures=None, evenements=None, equity=None, cash=None, ouvertures=None, refuses=(), codes_refus=None):
+    def __init__(self, gels=(), arrets=(), clotures=None, evenements=None, equity=None, cash=None, ouvertures=None, refuses=(), codes_refus=None,
+                 motifs_ajoutes=None):
         self.gels, self.arrets, self.refuses = set(gels), set(arrets), set(refuses)
-        self.codes_refus = codes_refus or {}
+        self.codes_refus, self.motifs_ajoutes = codes_refus or {}, motifs_ajoutes or {}
         self.clotures, self.evenements = clotures or {}, evenements or {}
         self.equity_par_date, self.cash_par_date, self.ouvertures = equity or {}, cash or {}, ouvertures or {}
         self.appels, self.ordre = [], 0
@@ -158,6 +160,8 @@ class FauxPoche:
             etat["disjoncteur"]["niveau"] = "GEL"
         if s in self.arrets:
             etat["arret"] = {"actif": True, "motifs": ["ARRET_TEST"]}
+        if s in self.motifs_ajoutes:
+            etat["arret"]["motifs"].append(self.motifs_ajoutes[s])
         for t in self.clotures.get(s, ()):
             etat["compteurs"]["n"] += 1
             etat["journal"].append(dict(t))
@@ -278,6 +282,11 @@ class TestChargement(unittest.TestCase):
         self.assertEqual(mod.__file__, CHEMIN_POCHE)
         self.assertEqual(rt.empreinte_poche(), sha(CHEMIN_POCHE))
 
+    def test_l_empreinte_seule_declenche_le_chargement(self):
+        rt._PO, rt._PO_EMPREINTE = None, None
+        self.assertEqual(rt.empreinte_poche(), sha(CHEMIN_POCHE))
+        self.assertEqual(rt.poche().__file__, CHEMIN_POCHE)
+
     def test_empreinte_de_ce_fichier(self):
         self.assertEqual(rt.empreinte_de_ce_fichier(), sha(CHEMIN_MODULE))
         self.assertEqual(rt.empreinte_fichier(CHEMIN_COEUR), sha(CHEMIN_COEUR))
@@ -323,7 +332,7 @@ class TestGrille(unittest.TestCase):
 
     def test_parametres_refuses(self):
         for chemin in ("signal.inconnu", "risque.risque_trade_pct", "frais.spread_pct", "disjoncteurs.dd_gel", "signal.vix_max",
-                       "signal.historique_min", "signal.saut_suspect", "stop", "a.b.c", "", 3):
+                       "signal.historique_min", "signal.saut_suspect", "stop", "a.b.c", "signal.cassure.x", "sortie.tp1_r.2", "", 3):
             with self.subTest(chemin=chemin):
                 e = self.erreurs({chemin: [1, 2]})
                 self.assertEqual(len(e), 1)
@@ -371,10 +380,24 @@ class TestGrille(unittest.TestCase):
         e = self.erreurs(grille)
         self.assertEqual(len(e), 10)
         self.assertEqual(len(set(e)), 10)
+        self.assertEqual(len({x.split(" : ")[0] for x in e}), 10, "une seule erreur par combinaison")
+        combo = {"sortie.tp1_r": [2.0, 0.5], "sortie.trail_atr": [3.0, 0.5]}
+        cumul = [c for c in rt.combinaisons(combo, self.p) if len(po.valider_params(c["p"])) > 1]
+        self.assertTrue(cumul, "au moins une combinaison viole plusieurs garde-fous à la fois")
+        self.assertEqual(len(self.erreurs(combo)), 3, "trois combinaisons invalides sur quatre, une erreur chacune")
 
     def test_les_erreurs_de_parametres_arretent_avant_le_produit(self):
         e = self.erreurs({"signal.inconnu": [1, 2], "stop.atr_stop": [2.5]})
         self.assertEqual(len(e), 2)        # la liste d'une seule valeur est aussi signalée : toutes les erreurs de forme, ensemble
+
+    def test_les_erreurs_de_parametres_passent_avant_le_nombre_de_combinaisons(self):
+        trois = {"signal.cassure": [20, 30, 40, 55, 80], "stop.atr_stop": [1.5, 2.0, 2.5, 3.0, 3.5], "sortie.tp1_r": [1.5, 2.0, 2.5, 3.0, 4.0]}
+        e = self.erreurs({**trois, "signal.vix_max": [1, 2]})
+        self.assertEqual(len(e), 1, e)
+        self.assertIn("grille.signal.vix_max : paramètre de signal, stop, sortie attendu", e[0])
+        e = self.erreurs({"sortie.tp1_r": [2.0, 0.5], "signal.inconnu": [1, 2]})
+        self.assertEqual(len(e), 1, "les combinaisons ne sont pas essayées tant que la forme des paramètres est fausse")
+        self.assertIn("signal.inconnu", e[0])
 
     def test_combinaisons_ordre_ecarts_et_copies(self):
         grille = {"stop.atr_stop": [2.0, 2.5], "signal.cassure": [40, 55]}
@@ -474,6 +497,18 @@ class TestDonnees(unittest.TestCase):
         self.assertEqual(e.details["indice"], "IDX")
         self.assertEqual(e.details["motifs"], ["BARRE_INCOHERENTE"])
         self.assertIn("indice IDX inutilisable : BARRE_INCOHERENTE", e.message)
+
+    def test_les_motifs_de_l_indice_sont_listes_une_fois_chacun(self):
+        brut = copy.deepcopy(self.brut)
+        for i in (100, 200, 300):
+            brut["series"]["IDX"]["barres"][i][2] = 0.5                    # trois barres incohérentes : un seul motif
+        e = self.erreur(brut)
+        self.assertEqual(e.details["motifs"], ["BARRE_INCOHERENTE"])
+        self.assertEqual(e.message, "indice IDX inutilisable : BARRE_INCOHERENTE")
+        brut["series"]["IDX"]["marche"] = "XNYS"
+        e = self.erreur(brut)
+        self.assertEqual(e.details["motifs"], ["BARRE_INCOHERENTE", "MARCHE_DIFFERENT"])
+        self.assertEqual(e.message, "indice IDX inutilisable : BARRE_INCOHERENTE, MARCHE_DIFFERENT")
 
     def test_indice_sur_un_autre_marche_arrete(self):
         brut = copy.deepcopy(self.brut)
@@ -643,6 +678,83 @@ class TestDonnees(unittest.TestCase):
 
 # ───────────────────────────── Vues bornées ─────────────────────────────
 
+class TestDonneesSynthetiques(unittest.TestCase):
+    """Le générateur de l'autotest et des tests : les tests de la simulation s'appuient sur ses propriétés."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.brut, cls.prives = rt.donnees_synthetiques(graine=1, n_seances=400)
+        cls.series = cls.brut["series"]
+        cls.actions = ("A1", "A2", "A3", "A4")
+
+    def test_format_du_fichier_et_des_parametres_prives(self):
+        self.assertEqual(self.brut["schema"], rt.SCHEMA_DONNEES)
+        self.assertEqual(sorted(self.series), ["A1", "A2", "A3", "A4", "E1", "IDX"])
+        self.assertEqual(sorted(self.brut["resultats"]), ["A1", "A2", "A3", "A4"])
+        self.assertEqual({k: v for k, v in self.prives.items() if k != "univers"},
+                         {"capital_initial_eur": 10000, "indice_reference": "IDX", "mode": "papier"})
+        self.assertEqual(sorted(self.prives["univers"]), ["A1", "A2", "A3", "A4", "E1"])
+        for cle, u in self.prives["univers"].items():
+            self.assertEqual((u["marche"], u["devise"], u["enveloppe"]), ("XPAR", "EUR", "PEA"), cle)
+            self.assertEqual(u["type"], "etf" if cle == "E1" else "action", cle)
+        for cle, s in self.series.items():
+            self.assertEqual((s["marche"], s["ajuste_splits"], s["source"]), ("XPAR", True, "synthetique"), cle)
+
+    def test_longueur_par_defaut_et_derniere_seance(self):
+        brut, _ = rt.donnees_synthetiques()
+        for s in brut["series"].values():
+            self.assertEqual(len(s["barres"]), 1100)
+            self.assertEqual(s["barres"][-1][0], "2026-12-04")
+
+    def test_barres_coherentes_a_quatre_decimales_avec_un_volume(self):
+        for cle, s in self.series.items():
+            barres = s["barres"]
+            self.assertEqual(len(barres), 400, cle)
+            self.assertEqual([b[0] for b in barres], sorted({b[0] for b in barres}), cle)
+            for _, o, h, b, c, v in barres:
+                self.assertGreaterEqual(h, max(o, c))
+                self.assertLessEqual(b, min(o, c))
+                self.assertEqual(v, 100000)
+                for x in (o, h, b, c):
+                    self.assertEqual(x, round(x, 4))
+        self.assertTrue(any(round(b[4], 2) != b[4] for b in self.series["A1"]["barres"]), "quatre décimales, pas deux")
+
+    def test_niveaux_de_depart_et_series_independantes(self):
+        for i, cle in enumerate(self.actions):
+            self.assertLess(abs(self.series[cle]["barres"][0][4] / (50.0 + 10 * i) - 1), 0.02, cle)
+        self.assertLess(abs(self.series["IDX"]["barres"][0][4] / 100.0 - 1), 0.02)
+        self.assertLess(abs(self.series["E1"]["barres"][0][4] / 80.0 - 1), 0.02)
+
+        def rendements(cle):
+            c = [b[4] for b in self.series[cle]["barres"]]
+            return [c[i] / c[i - 1] - 1 for i in range(1, len(c))]
+
+        for a, b in (("IDX", "E1"), ("IDX", "A1"), ("A1", "A2"), ("A2", "A3"), ("A3", "A4")):
+            self.assertLess(abs(statistics.correlation(rendements(a), rendements(b))), 0.5, (a, b))
+
+    def test_publications_tous_les_63_jours_et_calendrier_a_venir(self):
+        dates = [b[0] for b in self.series["A1"]["barres"]]
+        for i, cle in enumerate(self.actions):
+            publications = self.brut["resultats"][cle]
+            self.assertEqual(publications, sorted(set(publications)), cle)
+            positions = [dates.index(x) for x in publications if x <= dates[-1]]
+            # les dernières séances sont écartées : le calendrier à venir recouvre quelques séances de la série
+            self.assertEqual([k for k in positions if k < 380], list(range(10 + 7 * i, 380, 63)), cle)
+            a_venir = [x for x in publications if x > dates[-1]]
+            self.assertIn(len(a_venir), (1, 2), cle)
+
+    def test_les_jours_de_publication_bougent_nettement_plus_que_les_autres(self):
+        for cle in self.actions:
+            barres = self.series[cle]["barres"]
+            publications = set(self.brut["resultats"][cle])
+            mouvements = [(barres[i][0] in publications, abs(barres[i][4] / barres[i - 1][4] - 1)) for i in range(1, len(barres))]
+            jours = [m for est, m in mouvements if est]
+            autres = [m for est, m in mouvements if not est]
+            self.assertGreaterEqual(len(jours), 5, cle)
+            self.assertGreater(statistics.mean(jours), 2 * statistics.mean(autres), cle)
+            self.assertGreater(min(jours), 0.0)
+
+
 class TestVues(unittest.TestCase):
     def setUp(self):
         self.brut, self.prives, self.p, self.d = jeu()
@@ -661,6 +773,17 @@ class TestVues(unittest.TestCase):
                 self.assertEqual(vue[champ], plein[champ][a:k + 1], (k, champ))
             self.assertEqual(vue["anomalies"], [])
             self.assertEqual((vue["cle"], vue["marche"], vue["ajuste_splits"], vue["source"]), ("A1", "XPAR", True, "synthetique"))
+
+    def test_la_vue_recopie_les_champs_de_la_ligne_mais_jamais_ses_anomalies(self):
+        """Une ligne avec anomalie est exclue en amont : la vue n'en porte aucune (rien de ce qui est vu ne dépend d'une séance future)."""
+        S = dict(self.d["toutes"]["A1"]["S"], marche="XETR", ajuste_splits=False, source="autre source",
+                 anomalies=[{"code": "BARRE_INCOHERENTE", "date": "2020-01-01"}])
+        d = dict(self.d, toutes={**self.d["toutes"], "A1": {"S": S, "pos": self.d["toutes"]["A1"]["pos"]}})
+        v = rt.Vues(d, 420)
+        v.placer(self.S[500])
+        vue = v["A1"]
+        self.assertEqual((vue["cle"], vue["marche"], vue["ajuste_splits"], vue["source"]), ("A1", "XETR", False, "autre source"))
+        self.assertEqual(vue["anomalies"], [])
 
     def test_differentiel_contre_la_normalisation_de_production(self):
         brut = self.brut["series"]["A2"]
@@ -790,6 +913,29 @@ class TestFaitsResultats(unittest.TestCase):
         self.assertEqual(rt.RESULTATS_PASSES_MAX, 8)
         self.assertEqual(f.get("A1")["mouvements_resultats_pct"], attendu)
 
+    def test_moins_de_huit_publications_passees_toutes_retenues(self):
+        passees = [self.S[100 + 10 * i] for i in range(3)]
+        futures = [self.S[400 + 10 * i] for i in range(9)]
+        f, _ = self.faits({"A1": passees + futures}, 300)
+        self.assertEqual(f.get("A1")["prochains_resultats"], self.S[400].isoformat())
+        self.assertEqual(f.get("A1")["mouvements_resultats_pct"], [self.mouvement(100 + 10 * i) for i in range(3)])
+
+    def test_un_mouvement_connu_n_est_pas_recalcule_et_la_memoire_est_par_ligne(self):
+        dates = [self.S[300], self.S[320], self.S[600]]
+        d = dict(self.d, resultats={"A1": dates, "A2": dates}, mouvements={}, ignorer=False)
+        with mock.patch.object(rt, "_mouvement_resultats", wraps=rt._mouvement_resultats) as espion:
+            premier = rt.FaitsResultats(d, self.p, self.S[330]).get("A1")
+            self.assertEqual(espion.call_count, 2)                      # deux publications passées, chacune calculée une fois
+            self.assertEqual(rt.FaitsResultats(d, self.p, self.S[331]).get("A1"), premier)
+            self.assertEqual(espion.call_count, 2)                      # séance suivante : lu dans la mémoire partagée
+            a2 = rt.FaitsResultats(d, self.p, self.S[330]).get("A2")
+            self.assertEqual(espion.call_count, 4)                      # une autre ligne, mêmes dates : ses propres calculs
+        c2 = self.d["toutes"]["A2"]["S"]["c"]
+        propre = max(abs(c2[300] / c2[299] - 1), abs(c2[301] / c2[300] - 1))
+        self.assertNotAlmostEqual(propre, self.mouvement(300))
+        self.assertAlmostEqual(a2["mouvements_resultats_pct"][0], propre)
+        self.assertEqual({k[0] for k in d["mouvements"]}, {"A1", "A2"})
+
     def test_le_premier_jour_n_a_pas_de_mouvement(self):
         self.assertIsNone(rt._mouvement_resultats(self.d, "A1", self.S[0], 400))
         self.assertEqual(rt._mouvement_resultats(self.d, "A1", self.S[1], 400), self.mouvement(1))
@@ -797,6 +943,15 @@ class TestFaitsResultats(unittest.TestCase):
         self.assertEqual(rt._mouvement_resultats(self.d, "A1", self.S[400], 401), self.mouvement(400))
         derniere = len(self.S) - 1
         self.assertIsNone(rt._mouvement_resultats(self.d, "A1", self.S[derniere], derniere + 5))
+        self.assertIsNone(rt._mouvement_resultats(self.d, "A1", self.S[derniere], derniere))
+        self.assertEqual(rt._mouvement_resultats(self.d, "A1", self.S[derniere - 1], derniere), self.mouvement(derniere - 1))
+
+    def test_publication_de_l_avant_derniere_seance_connue_a_la_derniere(self):
+        derniere = len(self.S) - 1
+        f, d = self.faits({"A1": [self.S[derniere - 1], self.S[derniere] + dt.timedelta(days=30)]}, derniere)
+        self.assertEqual(f.get("A1"), {"prochains_resultats": (self.S[derniere] + dt.timedelta(days=30)).isoformat(),
+                                       "mouvements_resultats_pct": [self.mouvement(derniere - 1)]})
+        self.assertEqual(d["mouvements"], {("A1", self.S[derniere - 1]): self.mouvement(derniere - 1)})
 
     def test_mode_resultats_ignores_pour_une_action_sans_calendrier(self):
         f, _ = self.faits({}, 500, ignorer=True)
@@ -806,6 +961,9 @@ class TestFaitsResultats(unittest.TestCase):
         p["signal"]["horizon_defaut_seances"] = 20
         f, _ = self.faits({}, 500, ignorer=True, p=p)
         self.assertEqual(f.get("A1"), {"prochains_resultats": (self.S[500] + dt.timedelta(days=40)).isoformat()})
+        p["signal"]["horizon_defaut_seances"] = 25                                      # 37,5 jours : arrondi au supérieur, 38 + 10
+        f, _ = self.faits({}, 500, ignorer=True, p=p)
+        self.assertEqual(f.get("A1"), {"prochains_resultats": (self.S[500] + dt.timedelta(days=48)).isoformat()})
 
     def test_sans_calendrier_et_sans_mode_ignore_la_ligne_est_non_negociable(self):
         f, _ = self.faits({}, 500)
@@ -898,6 +1056,65 @@ class TestSignaux(unittest.TestCase):
         self.assertLessEqual(max(tous), self.S[-1])
         self.assertEqual(complet, rt.Chronologies(self.d).pour(self.p))
 
+    def test_la_plage_par_defaut_va_de_la_premiere_seance_simulable_a_la_derniere_incluses(self):
+        def toujours_long(cle, u, serie, indice, ctx, params):
+            return {"verdict": "LONG_OK", "mesures": {"rs_long": 1.5}, "entree_ref": 10.0, "stop_suggere": 9.0}
+
+        with mock.patch.object(po, "verdict_setup", side_effect=toujours_long):
+            ch = rt.calculer_chronologie(self.d, self.p)
+        L = rt.premiere_seance(self.p)
+        for cle in self.d["retenues"]:
+            self.assertEqual(sorted(ch[cle]), self.S[L:], cle)
+        self.assertEqual(ch["A1"][self.S[-1]], (1.5, 10.0, 9.0))
+
+    def test_force_relative_absente_ou_nulle_vaut_zero(self):
+        for mesures in ({}, {"rs_long": None}, {"rs_long": 0}):
+            with self.subTest(mesures=mesures):
+                def sans_force(cle, u, serie, indice, ctx, params, mesures=mesures):
+                    return {"verdict": "LONG_OK", "mesures": mesures, "entree_ref": 10.0, "stop_suggere": 9.0}
+
+                with mock.patch.object(po, "verdict_setup", side_effect=sans_force):
+                    ch = rt.calculer_chronologie(self.d, self.p, debut=500, fin=500)
+                self.assertEqual(ch["A1"][self.S[500]], (0.0, 10.0, 9.0))
+
+    def test_contexte_transmis_a_la_cascade(self):
+        recus = []
+
+        def espion(cle, u, serie, indice, ctx, params):
+            recus.append((cle, u, serie["d"][-1], indice["cle"], ctx, params))
+            return {"verdict": "REFUS"}
+
+        with mock.patch.object(po, "verdict_setup", side_effect=espion):
+            rt.calculer_chronologie(self.d, self.p, debut=500, fin=501)
+        self.assertEqual(len(recus), 2 * len(self.d["retenues"]))
+        for cle, u, derniere, cle_indice, ctx, params in recus:
+            self.assertIs(u, self.p["univers"][cle])
+            self.assertIs(params, self.p)
+            self.assertEqual(set(ctx), {"seances", "vix", "faits"})
+            self.assertEqual(ctx["seances"], {"XPAR": derniere})
+            self.assertIsNone(ctx["vix"], "pas de VIX dans le rétro-test : le filtre de volatilité n'est pas exercé")
+            self.assertIsInstance(ctx["faits"], rt.FaitsResultats)
+            self.assertEqual(ctx["faits"].seance, derniere)
+            self.assertEqual(cle_indice, "IDX")
+
+    def test_l_indice_propre_a_une_ligne_est_celui_que_la_cascade_recoit(self):
+        brut, prives = copy.deepcopy(self.brut), copy.deepcopy(self.prives)
+        brut["series"]["SEC"] = copy.deepcopy(brut["series"]["IDX"])
+        decaler_niveau(brut["series"]["SEC"], 0, 1.01)
+        prives["univers"]["A1"]["indice"] = "SEC"
+        p = po.charger_params(prives)
+        d = rt.preparer_donnees(brut, p)
+        recus = {}
+
+        def espion(cle, u, serie, indice, ctx, params):
+            recus.setdefault(cle, set()).add(indice["cle"])
+            return {"verdict": "REFUS"}
+
+        with mock.patch.object(po, "verdict_setup", side_effect=espion):
+            rt.calculer_chronologie(d, p, debut=500, fin=505)
+        self.assertEqual(recus["A1"], {"SEC"})
+        self.assertEqual(recus["A2"], {"IDX"})
+
     def test_progression_tous_les_250_jours(self):
         msgs = []
         rt.calculer_chronologie(self.d, self.p, debut=100, fin=799, progression=msgs.append)
@@ -919,6 +1136,9 @@ class TestSignaux(unittest.TestCase):
         chrono = rt.Chronologies(self.d, msgs.append)
         a = chrono.pour(self.p)
         self.assertEqual(msgs[0], "signaux : nouveau réglage (1)")
+        longueur = len(self.S) - rt.premiere_seance(self.p)
+        self.assertEqual(longueur, 380)
+        self.assertIn(f"signaux : séance 250/{longueur}", msgs, "la progression du calcul est relayée")
         n = len(msgs)
         q = copy.deepcopy(self.p)
         q["sortie"]["tp1_r"] = 3.0
@@ -977,6 +1197,17 @@ class TestSimulerBoucle(unittest.TestCase):
         self.assertEqual(f.appels_de("etat_vide"), [("etat_vide", S[499])])
         self.assertEqual([(a[1], a[2]) for a in f.appels_de("rejouer")], [(S[k], S[k].isoformat() + "T17:30:00Z") for k in range(500, 505)])
 
+    def test_le_capital_initial_vient_des_parametres(self):
+        p = copy.deepcopy(self.p)
+        for capital in (12345.5, 12345):
+            with self.subTest(capital=capital):
+                p["capital_initial_eur"] = capital
+                rt._PO = FauxPoche()
+                sim = rt.simuler(self.d, p, {}, 500, 502)
+                self.assertEqual((sim["capital"], sim["courbe"][0]), (float(capital), float(capital)))
+                self.assertIsInstance(sim["capital"], float)
+                self.assertIsInstance(sim["courbe"][0], float)
+
     def test_une_fenetre_d_une_seance(self):
         f = FauxPoche()
         sim = self.lancer(f, self.signaux("A1", 500, 500), 500, 500)
@@ -1011,6 +1242,24 @@ class TestSimulerBoucle(unittest.TestCase):
                          [("A2", S[501]), ("A3", S[501]), ("A1", S[501]), ("E1", S[501]), ("A4", S[502])])
         self.assertEqual([a[1] for a in f.appels_de("enregistrer")], ["A2", "A3", "A1", "E1", "A4"])
         self.assertEqual((sim["propositions"]["deposees"], sim["propositions"]["validees"], sim["propositions"]["rejets"]), (5, 5, {}))
+
+    def test_egalite_de_force_relative_departagee_par_la_cle(self):
+        S = self.S
+        chrono = {"A3": {S[501]: (0.3, 70.0, 66.0)}, "A2": {S[501]: (0.3, 60.0, 57.0)}, "A1": {S[501]: (0.3, 50.0, 48.0)},
+                  "E1": {S[501]: (0.5, 80.0, 77.0)}}
+        f = FauxPoche()
+        self.lancer(f, chrono)
+        self.assertEqual([a[1] for a in f.appels_de("valider")], ["E1", "A1", "A2", "A3"])
+
+    def test_exigence_de_sources_de_la_ligne_transmise_aux_observations(self):
+        S = self.S
+        p = copy.deepcopy(self.p)
+        p["univers"]["A2"]["exigences_cloture"] = {"sources_min": 4}
+        f = FauxPoche()
+        rt._PO = f
+        rt.simuler(self.d, p, {"A2": {S[501]: (0.3, 60.0, 57.0)}, "A1": {S[501]: (0.2, 50.0, 48.0)}}, 500, 505)
+        observations = {a[1]: a[4]["observations"] for a in f.appels_de("valider")}
+        self.assertEqual((len(observations["A2"]), len(observations["A1"])), (4, 2))
 
     def test_proposition_et_contexte_transmis_au_validateur(self):
         S = self.S
@@ -1084,6 +1333,12 @@ class TestSimulerBoucle(unittest.TestCase):
         self.assertEqual([a[2] for a in f.appels_de("valider")], [S[k] for k in range(500, 505)])
         self.assertEqual(f.appels_de("lever_gel"), [])
 
+    def test_les_motifs_d_arret_sont_ceux_du_jour_de_l_arret(self):
+        S = self.S
+        f = FauxPoche(arrets={S[505]}, motifs_ajoutes={S[507]: "MOTIF_TARDIF"})
+        sim = self.lancer(f, None, 500, 510)
+        self.assertEqual(sim["arret"], {"date": S[505].isoformat(), "motifs": ["ARRET_TEST"]})
+
     def test_arret_et_gel_ensemble(self):
         S = self.S
         f = FauxPoche(gels={S[502]}, arrets={S[503]}, refuses={"A1"})
@@ -1105,6 +1360,13 @@ class TestSimulerBoucle(unittest.TestCase):
                                          {"id": "PO2", "cle": "A2", "R_net": 0.5, "raison": "FIN_FENETRE", "fin_fenetre": True}])
         self.assertEqual(sim["courbe"][-1], 1010.0)         # après les deux soldes
         self.assertEqual(sim["expo"][-1], 0.0)
+
+    def test_positions_soldees_dans_l_ordre_de_leurs_identifiants(self):
+        S = self.S
+        f = FauxPoche(ouvertures={S[502]: [("PO2", "A2", 4), ("PO3", "A3", 5), ("PO1", "A1", 3)]})
+        sim = self.lancer(f, None, 500, 505)
+        self.assertEqual([a[1] for a in f.appels_de("sortie")], ["PO1", "PO2", "PO3"])
+        self.assertEqual([t["id"] for t in sim["trades"]], ["PO1", "PO2", "PO3"])
 
     def test_trades_normaux_puis_trades_de_fin_de_fenetre(self):
         S = self.S
@@ -1283,6 +1545,11 @@ class TestMesures(unittest.TestCase):
         self.assertEqual([t["R_net"] for t in a["trades"]], [2.0, -1.0, -0.5])
         self.assertEqual(a["kpi"], po.kpi(rt.compteurs_de(a["trades"])))
 
+    def test_l_exposition_moyenne_ignore_l_etat_d_ouverture(self):
+        a = rt.agreger([sim_fictive([100, 100, 100], [100, 100, 100], [0.9, 0.2, 0.4])])
+        self.assertEqual(a["n_seances"], 2)
+        self.assertAlmostEqual(a["exposition_moyenne"], 0.3)          # (0,2 + 0,4) / 2 : la séance 0 est l'état initial, pas une séance
+
     def test_le_drawdown_se_mesure_sur_la_courbe_chainee(self):
         w1 = sim_fictive([100, 120], [100, 100], [0.0, 0.0])
         w2 = sim_fictive([100, 90, 100], [100, 100, 100], [0.0, 0.0, 0.0])
@@ -1389,6 +1656,12 @@ class TestSelection(unittest.TestCase):
         ap = [{"id": 0, "ecarts": 0, "score": -0.5}, {"id": 1, "ecarts": 1, "score": -0.2}, {"id": 2, "ecarts": 1, "score": -0.9}]
         self.assertEqual(rt.choisir(ap, base), (1, "MEILLEUR_SCORE"))
 
+    def test_un_score_nul_est_eligible(self):
+        base = {"id": 0, "ecarts": 0}
+        ap = [{"id": 0, "ecarts": 0, "score": -0.5}, {"id": 1, "ecarts": 1, "score": 0.0}]
+        self.assertEqual(rt.choisir(ap, base), (1, "MEILLEUR_SCORE"))
+        self.assertEqual(rt.choisir([{"id": 0, "ecarts": 0, "score": 0.0}], base), (0, "PRODUCTION"))
+
     def test_aucune_combinaison_eligible_la_production_reste(self):
         base = {"id": 2, "ecarts": 0}
         self.assertEqual(rt.choisir([{"id": 0, "ecarts": 1, "score": None}, {"id": 2, "ecarts": 0, "score": None}], base), (2, "AUCUNE_ELIGIBLE"))
@@ -1418,6 +1691,26 @@ class TestVerdict(unittest.TestCase):
         v = self.verdict()
         self.assertEqual((v["verdict"], v["raisons"]), ("NON_REJETEE", []))
         self.assertTrue(all(c["ok"] is True for c in v["criteres"]))
+
+    def test_une_valeur_absente_n_est_ni_reussie_ni_echouee(self):
+        v = self.verdict(part_combos_positifs=None, part_fenetres_positives=None)
+        c = {x["code"]: x for x in v["criteres"]}
+        self.assertIsNone(c["PLATEAU"]["ok"])
+        self.assertIsNone(c["FENETRES"]["ok"])
+        self.assertEqual((v["verdict"], v["raisons"]), ("NON_CONCLUANT", ["FENETRES", "PLATEAU"]))
+
+    def test_chaque_critere_lit_son_seuil_et_le_dit_dans_son_libelle(self):
+        nouveaux = {"trades_min": 25, "cout_multiple": 3.0, "meilleurs_retires": 2, "fenetres_positives_min": 0.3, "plateau_min": 0.9}
+        with mock.patch.dict(rt.SEUILS, nouveaux):
+            v = self.verdict(n_trades=25, part_fenetres_positives=0.4, part_combos_positifs=0.6)
+        c = {x["code"]: x for x in v["criteres"]}
+        self.assertEqual((c["TRADES_SUFFISANTS"]["libelle"], c["TRADES_SUFFISANTS"]["seuil"], c["TRADES_SUFFISANTS"]["ok"]),
+                         ("au moins 25 trades hors échantillon", 25, True))
+        self.assertEqual(c["COUTS_DOUBLES"]["libelle"], "espérance encore positive avec des coûts ×3")
+        self.assertEqual(c["SANS_LES_MEILLEURS"]["libelle"], "espérance encore positive sans les 2 meilleurs trades")
+        self.assertEqual((c["FENETRES"]["seuil"], c["FENETRES"]["ok"]), (0.3, True))
+        self.assertEqual((c["PLATEAU"]["seuil"], c["PLATEAU"]["ok"]), (0.9, False))
+        self.assertEqual((v["verdict"], v["raisons"]), ("NON_CONCLUANT", ["PLATEAU"]))
 
     def test_criteres_ordre_types_unites_valeurs_et_seuils(self):
         v = self.verdict()
@@ -1506,6 +1799,16 @@ class TestVerdict(unittest.TestCase):
 
 # ───────────────────────────── Walk-forward ─────────────────────────────
 
+class ChronosVides:
+    """Remplace Chronologies : aucun signal, donc des simulations presque instantanées (la structure est seule en jeu)."""
+
+    def __init__(self, donnees, progression=None):
+        pass
+
+    def pour(self, q):
+        return {}
+
+
 class TestWalkForward(unittest.TestCase):
     def setUp(self):
         self.brut, self.prives, self.p, self.d = jeu()
@@ -1534,6 +1837,48 @@ class TestWalkForward(unittest.TestCase):
                 self.assertIn("fenêtres", e.message)
         e = self.erreur(self.d, self.p, None, 0, 20)
         self.assertEqual(e.code, 2)
+
+    def test_les_longueurs_minimales_sont_acceptees(self):
+        with mock.patch.object(rt, "Chronologies", ChronosVides):
+            wf = rt.walk_forward(self.d, self.p, copy.deepcopy(GRILLE_2X2), rt.IS_SEANCES_MIN, rt.OOS_SEANCES_MIN)
+            self.assertEqual((wf["is_seances"], wf["oos_seances"]), (126, 21))
+            wf = rt.walk_forward(self.d, self.p, None, 0, rt.OOS_SEANCES_MIN)
+            self.assertEqual((wf["is_seances"], wf["oos_seances"]), (0, 21))
+
+    def test_la_production_est_la_combinaison_sans_ecart_meme_au_milieu_de_la_grille(self):
+        grille = {"signal.cassure": [40, 55, 80], "sortie.tp1_r": [1.5, 2.0, 3.0]}
+        with mock.patch.object(rt, "Chronologies", ChronosVides):
+            wf = rt.walk_forward(self.d, self.p, grille, 126, 126)
+        self.assertEqual(wf["base_id"], 4)
+        self.assertEqual(wf["combinaisons"][4], {"id": 4, "valeurs": {"signal.cassure": 55, "sortie.tp1_r": 2.0}, "ecarts": 0})
+        self.assertIs(wf["base"], wf["surface"][4])
+        self.assertIs(wf["couts"]["x1"], wf["surface"][4])
+
+    def test_chaque_simulation_recoit_la_chronologie_de_ses_propres_parametres(self):
+        appels = []
+
+        class Chronos:
+            def __init__(self, donnees, progression=None):
+                pass
+
+            def pour(self, q):
+                return {"reglage": (q["signal"]["cassure"], q["stop"]["atr_stop"])}
+
+        def faux_simuler(donnees, q, chrono, i0, i1):
+            appels.append(((q["signal"]["cassure"], q["stop"]["atr_stop"]), chrono, (i0, i1)))
+            return sim_fictive([100.0, 100.0], [100.0, 100.0], [0.0, 0.0])
+
+        grille = {"signal.cassure": [40, 55], "stop.atr_stop": [2.0, 2.5]}
+        with mock.patch.object(rt, "Chronologies", Chronos), mock.patch.object(rt, "simuler", faux_simuler):
+            rt.walk_forward(self.d, self.p, grille, 126, 126)
+        tous = {(40, 2.0), (40, 2.5), (55, 2.0), (55, 2.5)}
+        fenetres = rt.fenetres_walk_forward(len(self.d["seances"]), rt.premiere_seance(self.p), 126, 126)
+        self.assertGreater(len(fenetres), 1)
+        for w in fenetres:
+            for nom in ("is", "oos"):
+                self.assertEqual({r for r, _, f in appels if f == w[nom]}, tous, (nom, w[nom]))
+        for reglage, chrono, fenetre in appels:
+            self.assertEqual(chrono, {"reglage": reglage}, fenetre)
 
     def test_historique_trop_court_code_6(self):
         brut, prives, p, d = jeu(n_seances=450)
@@ -1591,6 +1936,38 @@ class TestWalkForward(unittest.TestCase):
             self.assertEqual((f["apprentissage"], f["choisi"], f["raison"]), ([], 0, "AUCUNE_ELIGIBLE"))
         self.assertIs(wf["choisi"], wf["base"])
         self.assertEqual(wf["fenetres"][0]["fenetre"]["oos"], (420, 482))
+
+    def test_sans_grille_la_simulation_recoit_une_copie_des_parametres(self):
+        brut, prives, p, d = jeu()
+        recus = []
+
+        class Chronos:
+            def __init__(self, donnees, progression=None):
+                pass
+
+            def pour(self, q):
+                recus.append(q)
+                return {}
+
+        with mock.patch.object(rt, "Chronologies", Chronos):
+            rt.walk_forward(d, p, None, 0, 63)
+        self.assertTrue(recus)
+        self.assertTrue(all(q is not p for q in recus), "les paramètres de l'appelant ne sont jamais transmis à la simulation")
+        self.assertEqual(recus[0], p)
+
+    def test_le_resultat_choisi_assemble_les_tests_des_combinaisons_retenues(self):
+        def faux_simuler(donnees, q, chrono, i0, i1):
+            r = q["signal"]["cassure"] / 100.0                      # un trade par fenêtre : +0,40 (cassure 40) ou +0,55 (cassure 55)
+            return sim_fictive([100.0, 101.0], [100.0, 100.0], [0.0, 0.0], [trade_fictif(r)])
+
+        with mock.patch.object(rt, "Chronologies", ChronosVides), mock.patch.object(rt, "simuler", faux_simuler), \
+                mock.patch.object(rt, "choisir", lambda ap, base: (0, "MEILLEUR_SCORE")):
+            wf = rt.walk_forward(self.d, self.p, {"signal.cassure": [40, 55]}, 126, 126)
+        self.assertEqual((wf["base_id"], wf["reglage"], len(wf["fenetres"])), (1, True, 2))
+        self.assertAlmostEqual(wf["base"]["kpi"]["esperance_r"], 0.55)
+        self.assertAlmostEqual(wf["choisi"]["kpi"]["esperance_r"], 0.40)
+        self.assertEqual((wf["choisi"]["n_fenetres"], wf["choisi"]["kpi"]["n"]), (2, 2))
+        self.assertIs(wf["base"], wf["surface"][1])
 
     def test_sans_grille_l_apprentissage_demande_est_ignore(self):
         brut, prives, p, d = jeu()
@@ -1675,6 +2052,13 @@ class TestFormats(unittest.TestCase):
         self.assertEqual((rt._oui(None), rt._oui(True), rt._oui(False)), ("n.d.", "oui", "non"))
         self.assertEqual((rt._neg(None), rt._neg(0.5), rt._neg(-2)), (None, -0.5, 2))
 
+    def test_arrondi_des_mesures_du_rapport(self):
+        self.assertEqual(rt._a(0.123456789), 0.123457)
+        self.assertEqual(rt._a(0.123456789, 4), 0.1235)
+        self.assertEqual(rt._a(2), 2.0)
+        self.assertIsInstance(rt._a(2), float)
+        self.assertIsNone(rt._a(None))
+
     def test_valeur_d_un_critere_dans_son_unite(self):
         self.assertEqual(rt._valeur(None, "R"), "n.d.")
         self.assertEqual((rt._valeur(True, "oui/non"), rt._valeur(False, "oui/non")), ("oui", "non"))
@@ -1687,6 +2071,9 @@ class TestFormats(unittest.TestCase):
         self.assertEqual(rt._signe({"significatif": False, "trades": 100}), "non établi")
         self.assertEqual(rt._signe({"significatif": True, "trades": 40}), "établi")
         self.assertEqual(rt._signe({"significatif": True, "trades": 39}), "non établi (moins de 40 trades)")
+        with mock.patch.dict(rt.SEUILS, {"trades_min": 25}):
+            self.assertEqual(rt._signe({"significatif": True, "trades": 24}), "non établi (moins de 25 trades)")
+            self.assertEqual(rt._signe({"significatif": True, "trades": 25}), "établi")
 
     def test_lignes_de_surface(self):
         def ligne(i, e, ecarts=1):
@@ -1694,12 +2081,41 @@ class TestFormats(unittest.TestCase):
         surface = [ligne(i, 0.1 * i, 0 if i == 7 else 1) for i in range(12)]
         self.assertEqual([s["id"] for s in rt.lignes_surface(surface, 2)], [11, 10, 7, 1, 0])
         self.assertEqual([s["id"] for s in rt.lignes_surface(surface, 1)], [11, 7, 0])
+        self.assertEqual([s["id"] for s in rt.lignes_surface(surface, 0)], [7], "aucune extrémité demandée : la production seule")
         self.assertEqual([s["id"] for s in rt.lignes_surface(surface, 6)], list(range(11, -1, -1)))
         surface[10]["esperance_r"] = None
         self.assertEqual([s["id"] for s in rt.lignes_surface(surface, 2)], [11, 9, 7, 1, 0])
         egalite = [ligne(3, 0.5), ligne(1, 0.5), ligne(2, 0.5, 0)]
         self.assertEqual([s["id"] for s in rt.lignes_surface(egalite, 1)], [1, 2, 3])
         self.assertEqual(rt.lignes_surface([], 5), [])
+
+
+def trade_complet(r):
+    """Un trade au format du journal de la poche (les champs que le rapport recopie)."""
+    return {"cle": "A1", "date_entree": "2026-01-05", "date_sortie": "2026-02-02", "entree": 10.0, "sortie_moy": 11.0, "unites": 3, "R_net": r,
+            "raison": "SORTIE_TEMPS", "tp1_pris": False, "sessions": 20, "fin_fenetre": False}
+
+
+@functools.lru_cache(maxsize=None)
+def wf_choix_force(sans_trade=(), signe=1):
+    """Walk-forward où la sélection retient la combinaison 0 (cassure 40, +0,40 R) et non la production (cassure 55, +0,55 R) : seul le
+    rapport est en jeu, les simulations sont remplacées par 24 trades par fenêtre (R = espérance ± 0,2, donc un score défini). `sans_trade` :
+    parmi « apprentissage », « test_choisi », « test_production », les simulations qui n'ont aucun trade. `signe` : -1 pour des
+    espérances négatives (le verdict est alors REJETEE : 96 trades hors échantillon)."""
+    brut, prives, p, d = _jeu()
+
+    def faux_simuler(donnees, q, chrono, i0, i1):
+        r = q["signal"]["cassure"] / 100.0
+        apprentissage = i1 - i0 + 1 == 126
+        vide = ("apprentissage" in sans_trade and apprentissage) \
+            or ("test_choisi" in sans_trade and not apprentissage and r == 0.40) \
+            or ("test_production" in sans_trade and not apprentissage and r == 0.55)
+        n = 0 if vide else 24
+        return sim_fictive([100.0, 100.0 + r], [100.0, 100.0], [0.0, 0.0], [trade_complet(signe * r + 0.2 * (-1) ** i) for i in range(n)])
+
+    with mock.patch.object(rt, "Chronologies", ChronosVides), mock.patch.object(rt, "simuler", faux_simuler), \
+            mock.patch.object(rt, "choisir", lambda ap, base: (0, "MEILLEUR_SCORE")):
+        return rt.walk_forward(d, p, {"signal.cassure": [40, 55]}, 126, 63)
 
 
 class TestResume(unittest.TestCase):
@@ -1719,6 +2135,34 @@ class TestResume(unittest.TestCase):
         vide = rt.resume_agregat(rt.agreger([]))
         self.assertIsNone(vide["exposition_moyenne"])
         self.assertIsNone(vide["esperance_r"])
+
+    def test_chaque_champ_du_resume_vient_de_sa_source(self):
+        net = sim_fictive([100, 110, 99], [100, 105, 102], [0.0, 0.5, 0.0],
+                          [trade_fictif(1.0), trade_fictif(1.1), trade_fictif(0.9), trade_fictif(1.0, True)], gels=["2026-01-05"])
+        mauvaise = sim_fictive([100, 90], [100, 98], [0.0, 0.25], [trade_fictif(-0.2)], arret={"date": "2026-02-02", "motifs": ["X"]})
+        bruite = sim_fictive([100, 101], [100, 100], [0.0, 0.0], [trade_fictif(r) for r in (1.0, -1.0, 0.5, -0.8, 0.2)])
+        resultats = {}
+        for nom, sims in (("net", [net, mauvaise]), ("bruite", [bruite])):
+            a = rt.agreger(sims)
+            k, r = a["kpi"], rt.resume_agregat(a)
+            resultats[nom] = r
+            self.assertEqual(r["trades"], k["n"], nom)
+            for champ in ("taux_reussite", "gain_moyen_r", "perte_moyenne_r", "payoff", "profit_factor", "esperance_r", "total_r", "ecart_type_r",
+                          "erreur_type_r", "t", "significatif"):
+                self.assertEqual(r[champ], k[champ], (nom, champ))
+            for champ, source in (("rendement", "rendement"), ("rendement_indice", "rendement_indice"),
+                                  ("rendement_indice_expose", "rendement_indice_expose"), ("ecart_expose", "ecart_expose"),
+                                  ("exposition_moyenne", "exposition_moyenne"), ("drawdown_max", "drawdown_max")):
+                self.assertEqual(r[champ], round(a[source], 6), (nom, champ))
+            self.assertEqual((r["gels"], r["arret"], r["trades_soldes_en_fin_de_fenetre"], r["fenetres"], r["fenetres_positives"], r["seances"]),
+                             (a["gels"], a["arret"], a["fin_fenetre"], a["n_fenetres"], a["fenetres_positives"], a["n_seances"]), nom)
+        net, bruite = resultats["net"], resultats["bruite"]
+        self.assertNotEqual(net["ecart_type_r"], net["erreur_type_r"])
+        self.assertNotEqual(net["rendement_indice"], net["rendement_indice_expose"])
+        self.assertEqual((net["fenetres"], net["fenetres_positives"], net["gels"], net["trades_soldes_en_fin_de_fenetre"]), (2, 1, 1, 1))
+        self.assertEqual(net["arret"], {"date": "2026-02-02", "motifs": ["X"]})
+        self.assertIs(net["significatif"], True)
+        self.assertIs(bruite["significatif"], False)
 
     def test_trade_du_rapport(self):
         t = {"id": "PO-1", "cle": "A1", "jambe": "systematique", "date_entree": "2026-01-05", "date_sortie": "2026-02-02", "entree": 10.0,
@@ -1757,6 +2201,79 @@ class TestRapport(unittest.TestCase):
         self.assertEqual(r["couts"]["x1"], r["hors_echantillon"])
         self.assertEqual(len(r["fenetres_de_test"]), 4)
         self.assertEqual(len(r["surface"]), 4)
+
+    def test_conditions_du_rapport_reprennent_chaque_champ_de_leur_source(self):
+        brut, prives, p, d = jeu()
+        p["frais"] = {"pct_par_ordre": 0.002, "spread_pct": 0.0005}
+        exclues = {"A9": ["BARRE_INCOHERENTE", "SERIE_COURTE_FIN"]}
+        donnees = dict(d, exclues=exclues, sans_calendrier=["A1"], ignorer=True, sources=["Euronext", "Données SYNTHETIQUE"])
+        c = rt.construire_rapport(donnees, p, wf_petit(), contexte(donnees, GRILLE_2X2))["conditions"]
+        self.assertEqual((c["lignes_exclues"], c["actions_sans_calendrier"], c["resultats_ignores"]), (exclues, ["A1"], True))
+        self.assertEqual((c["frais_pct_par_ordre"], c["spread_pct"], c["capital_initial_eur"]), (0.002, 0.0005, 10000))
+        for sources, synthetique in ((["Euronext"], False), (["Données SYNTHETIQUE"], True), (["Euronext", "Données SYNTHETIQUE"], True),
+                                     (["synthetique"], True), ([], False)):
+            with self.subTest(sources=sources):
+                donnees = dict(d, sources=sources)
+                self.assertIs(rt.construire_rapport(donnees, p, wf_petit(), contexte(donnees, GRILLE_2X2))["conditions"]["synthetique"], synthetique)
+
+    def test_le_rapport_porte_une_copie_des_seuils(self):
+        brut, prives, p, d = jeu()
+        r = rt.construire_rapport(d, p, wf_petit(), contexte(d, GRILLE_2X2))          # pas la copie profonde de setUp : l'objet tel que construit
+        self.assertEqual(r["seuils"], rt.SEUILS)
+        self.assertIsNot(r["seuils"], rt.SEUILS)
+
+    def test_rapport_quand_la_selection_s_ecarte_de_la_production(self):
+        wf, (_, _, p, d) = wf_choix_force(), jeu()
+        r = rt.construire_rapport(d, p, wf, contexte(d, {"signal.cassure": [40, 55]}))
+        self.assertEqual((wf["base_id"], len(wf["fenetres"])), (1, 4))
+        # les mesures du verdict et le résultat hors échantillon sont ceux de la production, jamais ceux du choix
+        self.assertAlmostEqual(r["hors_echantillon"]["esperance_r"], 0.55)
+        self.assertEqual(r["hors_echantillon"], rt.resume_agregat(wf["base"]))
+        self.assertEqual(r["trades_hors_echantillon"], [rt._trade(t) for t in wf["base"]["trades"]])
+        self.assertEqual(len(r["trades_hors_echantillon"]), 4 * 24)
+        self.assertAlmostEqual(sum(t["R_net"] for t in r["trades_hors_echantillon"]) / 96, 0.55)
+        for f, w in zip(r["fenetres_de_test"], wf["fenetres"]):
+            self.assertEqual((f["choisi"], f["raison"], f["valeurs_choisies"]), (0, "MEILLEUR_SCORE", {"signal.cassure": 40}))
+            self.assertAlmostEqual(f["production"]["esperance_r"], 0.55)
+            self.assertAlmostEqual(f["test_choisi"]["esperance_r"], 0.40)
+            ap = next(a for a in w["apprentissage"] if a["id"] == 0)
+            self.assertIsNotNone(ap["score"])
+            self.assertEqual(f["apprentissage_choisi"], {"trades": 24, "esperance_r": ap["kpi"]["esperance_r"], "score": round(ap["score"], 6)})
+            self.assertAlmostEqual(f["apprentissage_choisi"]["esperance_r"], 0.40)
+            self.assertLess(f["apprentissage_choisi"]["score"], 0.40)
+        g = r["reglage"]
+        self.assertEqual((g["changements"], g["fenetres"], g["apporte"]), (4, 4, False))
+        self.assertAlmostEqual(g["esperance_test_choisi"], 0.40)
+        self.assertAlmostEqual(g["esperance_test_production"], 0.55)
+        self.assertAlmostEqual(g["esperance_apprentissage_moyenne"], 0.40)
+        self.assertEqual(g["degradation"], 0.0)
+
+    def test_rapport_sans_trade_en_apprentissage_aucune_esperance_inventee(self):
+        wf, (_, _, p, d) = wf_choix_force(("apprentissage",)), jeu()
+        r = rt.construire_rapport(d, p, wf, contexte(d, {"signal.cassure": [40, 55]}))
+        for f in r["fenetres_de_test"]:
+            self.assertEqual(f["apprentissage_choisi"], {"trades": 0, "esperance_r": None, "score": None})
+        g = r["reglage"]
+        self.assertEqual((g["changements"], g["fenetres"]), (4, 4))
+        self.assertIsNone(g["esperance_apprentissage_moyenne"])
+        self.assertIsNone(g["degradation"])
+        self.assertAlmostEqual(g["esperance_test_choisi"], 0.40)
+        self.assertIs(g["apporte"], False)
+
+    def test_rapport_sans_trade_en_test_ni_degradation_ni_apport_inventes(self):
+        brut, prives, p, d = jeu()
+        contexte_grille = contexte(d, {"signal.cassure": [40, 55]})
+        g = rt.construire_rapport(d, p, wf_choix_force(("test_choisi",)), contexte_grille)["reglage"]
+        self.assertIsNone(g["esperance_test_choisi"])
+        self.assertIsNone(g["degradation"])
+        self.assertIsNone(g["apporte"])
+        self.assertAlmostEqual(g["esperance_test_production"], 0.55)
+        self.assertAlmostEqual(g["esperance_apprentissage_moyenne"], 0.40)
+        g = rt.construire_rapport(d, p, wf_choix_force(("test_production",)), contexte_grille)["reglage"]
+        self.assertIsNone(g["esperance_test_production"])
+        self.assertIsNone(g["apporte"])
+        self.assertAlmostEqual(g["esperance_test_choisi"], 0.40)
+        self.assertEqual(g["degradation"], 0.0)
 
     def test_fenetres_de_test_du_rapport(self):
         wf, r = wf_petit(), self.r
@@ -1809,6 +2326,75 @@ class TestRapport(unittest.TestCase):
                 self.assertTrue(t.startswith(f"# Rétro-test de la jambe systématique — {verdict}\n"))
                 self.assertIn(f"**Verdict : {rt.LIBELLES_VERDICT[verdict]}.**", t)
                 self.assertIn(rt.SUITE[verdict], t)
+
+    def test_textes_fixes_du_rapport_pour_chaque_issue(self):
+        attendus = {
+            "REJETEE": ("REJETÉE — l'idée est éliminée : ne pas passer au papier avec ces paramètres",
+                        "Un nouveau réglage est un nouvel essai, à compter."),
+            "NON_CONCLUANT": ("NON CONCLUANT — rien n'est éliminé, rien n'est établi", "sa porte est le processus (PROCEDURE_PAPIER.md)."),
+            "NON_REJETEE": ("NON REJETÉE — l'idée a survécu à ces tests, sur ces données ; ce n'est pas une validation",
+                            "Ce résultat ne prouve rien sur l'avenir ; sa porte de passage reste le processus (PROCEDURE_PAPIER.md)."),
+        }
+        for verdict, (libelle, suite) in attendus.items():
+            with self.subTest(verdict=verdict):
+                r = copy.deepcopy(self.r)
+                r["verdict"]["verdict"] = verdict
+                t = self.md(r)
+                self.assertIn(f"**Verdict : {libelle}.**", t)
+                self.assertIn(suite, t)
+                self.assertIn("> Un rétro-test sert à éliminer les mauvaises idées, pas à prouver qu'une stratégie marche.", t)
+
+    def test_ligne_de_critere_mesure_puis_seuil(self):
+        r = copy.deepcopy(self.r)
+        r["verdict"] = rt.evaluer_verdict(MESURES_OK)
+        t = self.md(r)
+        self.assertIn("| au moins 40 trades hors échantillon | robustesse | 100 | 40 | oui |", t)
+        self.assertIn(f"| part des fenêtres de test à R total positif | robustesse | {rt._pc(0.8)} | {rt._pc(0.5)} | oui |", t)
+        self.assertIn(f"| espérance nette hors échantillon strictement positive | éliminatoire | {rt._rr(0.2)} | {rt._rr(0.0)} | oui |", t)
+
+    def test_tracabilite_triee_par_nom(self):
+        lignes = [x for x in self.md().split("## Traçabilité")[1].splitlines() if x.startswith("- ")]
+        noms = [x[2:].split(" : ")[0] for x in lignes]
+        self.assertGreater(len(noms), 3)
+        self.assertEqual(noms, sorted(noms))
+        self.assertNotEqual(list(self.r["empreintes"]), sorted(self.r["empreintes"]), "l'ordre d'origine n'est pas déjà trié")
+
+    def test_libelle_du_multiple_de_couts_suit_le_seuil(self):
+        with mock.patch.dict(rt.SEUILS, {"cout_multiple": 3.0}):
+            t = self.md()
+        self.assertIn("| ×3 |", t)
+        self.assertNotIn("| ×2 |", t)
+
+    def test_grille_et_combinaisons_rendues_dans_l_ordre_des_chemins(self):
+        r = copy.deepcopy(self.r)
+        r["conditions"]["grille"] = {"sortie.tp1_r": [1.5, 2.0], "signal.cassure": [40, 55]}
+        self.assertIn("signal.cassure ∈ {40, 55} ; sortie.tp1_r ∈ {1.5, 2}.", self.md(r))
+        r["fenetres_de_test"][0]["valeurs_choisies"] = {"sortie.tp1_r": 2.0, "signal.cassure": 40}
+        self.assertIn("| signal.cassure=40, sortie.tp1_r=2 (", self.md(r))
+        r["surface"] = [{"id": 0, "valeurs": {"sortie.tp1_r": 2.0, "signal.cassure": 40}, "ecarts": 1, "trades": 10, "esperance_r": 0.2, "rendement": 0.0}]
+        self.assertIn("| signal.cassure=40, sortie.tp1_r=2 | 10 |", self.md(r))
+
+    def test_mediane_de_la_surface_et_nombre_de_lignes_montrees(self):
+        r = copy.deepcopy(self.r)
+        r["surface"] = [{"id": i, "valeurs": {"a": i}, "ecarts": 1, "trades": 10, "esperance_r": e, "rendement": 0.0}
+                        for i, e in enumerate((-1.0, 0.0, 3.0))]
+        self.assertIn(f"minimum {rt._rr(-1.0)}, médiane {rt._rr(0.0)}, maximum {rt._rr(3.0)}", self.md(r))
+        with mock.patch.object(rt, "SURFACE_EXTREMES", 2):
+            self.assertIn("Production, 2 meilleures et 2 moins bonnes ;", self.md(r))
+
+    def test_reglage_lisible_quand_la_selection_s_ecarte_de_la_production(self):
+        wf, (_, _, p, d) = wf_choix_force(), jeu()
+        r = rt.construire_rapport(d, p, wf, contexte(d, {"signal.cassure": [40, 55]}))
+        t = rt.rendre_rapport(r)
+        self.assertIn("Critère de sélection, écrit à l'avance : espérance nette moins une erreur-type, 20 trades au moins en apprentissage ; "
+                      "à égalité, la combinaison la plus proche de la production. Combinaison changée dans 4 fenêtre(s) sur 4.", t)
+        for f in r["fenetres_de_test"]:
+            self.assertIn(f"| {C.fmt_date(f['test']['debut'])} | signal.cassure=40 (changée) | {rt._rr(0.40)} (24 trades) | {rt._rr(0.40)} (24) | "
+                          f"{rt._rr(0.55)} (24) |", t)
+        g = r["reglage"]
+        self.assertIn(f"Hors échantillon, le réglage donne {rt._rr(0.40)} contre {rt._rr(0.55)} pour les paramètres de production ; "
+                      f"l'espérance moyenne en apprentissage de la combinaison retenue était {rt._rr(0.40)} (dégradation {rt._rr(g['degradation'])}). "
+                      "Le réglage n'apporte rien : les paramètres de production sont conservés.", t)
 
     def test_bandeau_donnees_synthetiques(self):
         self.assertIn("**DONNÉES SYNTHÉTIQUES**", self.md())
@@ -2073,6 +2659,27 @@ class TestCommandeRapport(Atelier):
         self.assertEqual(rapport["version"], rt.VERSION)
         self.assertEqual([sha(f) for f in entrees], avant, "les fichiers d'entrée ne sont pas modifiés")
 
+    def test_le_dossier_de_sortie_est_rapporte_tel_que_donne(self):
+        ancien = os.getcwd()
+        os.chdir(self.d)
+        self.addCleanup(os.chdir, ancien)
+        with mock.patch.object(rt, "walk_forward", return_value=wf_sans_grille()):
+            c, out, err = self.lancer("retrotest", *self.commun(sortie=os.path.join("rapports", "essai")))
+        self.assertEqual(c, 0, out + err)
+        self.assertEqual(json.loads(out)["sortie"], os.path.join("rapports", "essai"))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.d, "rapports", "essai"))), ["rapport_retrotest.json", "rapport_retrotest.md"])
+
+    def test_un_verdict_rejetee_n_est_pas_une_erreur_de_la_commande(self):
+        grille = self.fichier_json("grille_cassure.json", {"schema": rt.SCHEMA_GRILLE, "parametres": {"signal.cassure": [40, 55]}})
+        with mock.patch.object(rt, "walk_forward", return_value=wf_choix_force(signe=-1)):
+            c, out, err = self.lancer("walk-forward", *self.commun(grille=grille, is_seances=126))
+        self.assertEqual((c, err), (0, ""), out)
+        resume = json.loads(out)
+        self.assertEqual((resume["verdict"], resume["trades_hors_echantillon"]), ("REJETEE", 96))
+        self.assertLess(resume["esperance_r"], 0)
+        texte_json, _ = self.lire_sortie()
+        self.assertEqual(json.loads(texte_json)["verdict"]["verdict"], "REJETEE")
+
     def test_walk_forward_avec_grille_explicite(self):
         with mock.patch.object(rt, "walk_forward", return_value=wf_petit()) as wf:
             c, out, err = self.lancer("walk-forward", *self.commun(grille=self.f_grille, is_seances=126))
@@ -2209,6 +2816,12 @@ class TestCommandeRefus(Atelier):
         self.assertEqual(r["empreinte"], C.empreinte(self.prives))
         r = self.refus(2, "walk-forward", *self.commun(empreinte_params=""))
         self.assertIn("paramètres refusés : empreinte attendue non fournie", r["erreur"])
+
+    def test_le_message_d_erreur_garde_ses_accents(self):
+        c, out, err = self.lancer("retrotest", *self.commun(empreinte_params="0" * 64))
+        self.assertEqual((c, err), (2, ""))
+        self.assertIn("paramètres refusés : bloc différent de celui du prompt", out)
+        self.assertNotIn("\\u", out)
 
     def test_les_empreintes_annoncees_sont_acceptees_en_majuscules(self):
         # acceptées : le refus suivant est celui du fichier de données absent (5), pas celui des paramètres (2) ni du cœur (3)
@@ -2392,6 +3005,7 @@ class TestCommandeArguments(Atelier):
             "commande inconnue": ["inconnue"],
             "retrotest sans options": ["retrotest"],
             "walk-forward sans options": ["walk-forward"],
+            "sans fichier de paramètres": ["retrotest", *self.commun(params=None)],
             "sans empreinte des paramètres": ["retrotest", *self.commun(empreinte_params=None)],
             "sans empreinte du cœur": ["retrotest", *self.commun(empreinte_coeur=None)],
             "sans données": ["retrotest", *self.commun(donnees=None)],
@@ -2500,6 +3114,69 @@ class TestSelftest(unittest.TestCase):
             "grille : le risque par trade ne se règle pas sur l'historique", "grille : plus de 81 combinaisons refusées",
             "verdict : espérance négative avec assez de trades → REJETEE",
             "verdict : espérance négative sans assez de trades → NON_CONCLUANT", "verdict : plateau non évalué → NON_CONCLUANT"]))
+
+    def en_echec(self, r):
+        return [c["nom"] for c in r["controles"] if not c["ok"]]
+
+    def test_des_parametres_refuses_par_la_production_sont_detectes(self):
+        with mock.patch.object(rt.poche(), "valider_params", return_value=["refusé"]):
+            r = rt.selftest()
+        self.assertFalse(r["ok"])
+        self.assertIn("jeu synthétique : paramètres acceptés par les garde-fous de production", self.en_echec(r))
+
+    def test_des_fenetres_decalees_ou_qui_se_touchent_mal_sont_detectees(self):
+        vrai = rt.fenetres_walk_forward
+        nom = "fenêtres : tests contigus, apprentissage juste avant, 3 fenêtres sur 2000 séances"
+
+        def decalees(*a, **k):
+            return [{**f, "oos": (f["oos"][0] + 1, f["oos"][1] + 1)} for f in vrai(*a, **k)]
+
+        def chevauchantes(*a, **k):
+            return [{**f, "is": (f["is"][0], f["oos"][0])} for f in vrai(*a, **k)]
+
+        def trop_peu(*a, **k):
+            return vrai(*a, **k)[:2]
+
+        for nom_variante, variante in (("décalées", decalees), ("chevauchantes", chevauchantes), ("trop peu", trop_peu)):
+            with self.subTest(nom_variante), mock.patch.object(rt, "fenetres_walk_forward", variante):
+                r = rt.selftest()
+                self.assertFalse(r["ok"])
+                self.assertEqual(self.en_echec(r), [nom])
+
+    def test_un_calcul_instable_est_detecte(self):
+        vrai = rt.simuler
+        appels = []
+
+        def instable(*a, **k):
+            appels.append(1)
+            return {**vrai(*a, **k), "bruit": len(appels)}               # une clé que le contrôle de l'avenir ne regarde pas
+
+        with mock.patch.object(rt, "simuler", instable):
+            r = rt.selftest()
+        self.assertEqual(self.en_echec(r), ["déterminisme : deux exécutions identiques"])
+
+    def test_un_jeu_sans_proposition_est_detecte(self):
+        vrai = rt.simuler
+
+        def vide(*a, **k):
+            r = vrai(*a, **k)
+            return {**r, "propositions": {**r["propositions"], "deposees": 0}}
+
+        with mock.patch.object(rt, "simuler", vide):
+            r = rt.selftest()
+        self.assertEqual(self.en_echec(r), ["le jeu synthétique produit des propositions (le contrôle suivant n'est pas vide)"])
+
+    def test_avenir_modifie_garde_les_dates_et_volumes_d_origine(self):
+        brut, _ = rt.donnees_synthetiques(graine=3, n_seances=900)
+        for serie in brut["series"].values():
+            for j in (701, 800, 899):
+                serie["barres"][j][0] = f"1999-01-{j % 28 + 1:02d}"
+                serie["barres"][j][5] = 777 + j
+        out = rt._avenir_modifie(brut, 4, 700, 900)
+        for cle, serie in out["series"].items():
+            for j in (701, 800, 899):
+                self.assertEqual((serie["barres"][j][0], serie["barres"][j][5]),
+                                 (brut["series"][cle]["barres"][j][0], brut["series"][cle]["barres"][j][5]), (cle, j))
 
     def test_avenir_modifie_ne_change_que_l_avenir(self):
         brut, _ = rt.donnees_synthetiques(graine=3, n_seances=900)

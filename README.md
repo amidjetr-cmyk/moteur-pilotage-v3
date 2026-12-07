@@ -123,7 +123,7 @@ Aucun verdict sur des données de marché n'est produit par ce dépôt : il ne c
 
 ```sh
 python3 -B -m unittest test_poche_offensive
-python3 -B -m unittest test_poche_retrotest        # une à deux minutes
+python3 -B -m unittest test_poche_retrotest        # environ deux minutes
 ```
 
 ## Ce qu'il ne faut pas publier
