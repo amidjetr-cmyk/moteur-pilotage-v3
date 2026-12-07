@@ -21,7 +21,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
@@ -1389,6 +1388,1172 @@ class TestPlafondDeLaPoche(unittest.TestCase):
     def test_montant_invalide(self):
         for montant in (0, -5, "x", None):
             refuse(self, etat_reel(), {"type": "VERSEMENT", "date": "2026-12-04", "montant": montant}, "montant : nombre positif attendu (en euros)")
+
+
+# ═════════════════════════════ Mesure du palier et passage au palier suivant ═════════════════════════════
+
+def etat_palier_mur(**modifs):
+    """État réel dont la mesure du palier est remplie : 30 trades (+0,2 R en moyenne), aucune violation, drawdown maximal de 3 %,
+    poche +5 % pour un indice +2 %, freins normaux, rien à confirmer."""
+    e = etat_reel()
+    e["compteurs"].update({"n": 30, "gagnants": 20, "perdants": 10, "somme_r": 6.0, "somme_r2": 12.0, "gains_r": 9.0, "pertes_r": 3.0})
+    e["reel"]["palier"]["dd_max"] = 0.03
+    e["historique"] = [{"d": "2026-12-04", "eq": 10000.0, "verse": 0.0, "idx": 100.0}, {"d": "2027-03-05", "eq": 10500.0, "verse": 0.0, "idx": 102.0}]
+    e["derniere_seance"] = "2027-03-05"
+    e = po.sceller(e)
+    return T.reseller(e, **modifs) if modifs else e
+
+
+def mesure(etat, p=None):
+    return po.mesure_palier(etat, p or PARAMS_REEL)
+
+
+def criteres_ko(m):
+    return [k for k, x in m["criteres"].items() if not x["ok"]]
+
+
+class TestMesureDuPalier(unittest.TestCase):
+    def test_etat_neuf(self):
+        m = mesure(etat_reel())
+        self.assertEqual((m["palier"], m["depuis"], m["suivant"], m["risque_max_suivant"], m["ok"]), (1, "2026-12-04", 2, 0.0075, False))
+        c = m["criteres"]
+        self.assertEqual(list(c), ["trades", "esperance", "violations", "drawdown", "indice", "freins", "confirmations"])
+        self.assertEqual(c["trades"], {"valeur": 0, "seuil": 30, "ok": False})
+        self.assertEqual(c["esperance"], {"valeur": None, "seuil": 0.0, "ok": False})
+        self.assertEqual(c["violations"], {"valeur": 0, "seuil": 0, "ok": True})
+        self.assertEqual(c["drawdown"], {"valeur": 0.0, "seuil": 0.08, "ok": True})
+        self.assertEqual(c["indice"], {"valeur": None, "seuil": 0.0, "ok": False})
+        self.assertEqual(c["freins"], {"valeur": "NORMAL", "seuil": "NORMAL", "ok": True})
+        self.assertEqual(c["confirmations"], {"valeur": 0, "seuil": 0, "ok": True})
+        self.assertEqual(m["performance"], {"disponible": False, "points": 0})
+        self.assertEqual(criteres_ko(m), ["trades", "esperance", "indice"])
+
+    def test_mesure_remplie(self):
+        m = mesure(etat_palier_mur())
+        self.assertTrue(m["ok"], m["criteres"])
+        self.assertEqual(criteres_ko(m), [])
+        self.assertEqual(m["criteres"]["trades"]["valeur"], 30)
+        self.assertEqual(m["criteres"]["esperance"]["valeur"], 0.2)
+        self.assertAlmostEqual(m["performance"]["ecart"], 0.05 - 0.02, places=6)
+        self.assertEqual((m["performance"]["depuis"], m["performance"]["jusqu_au"], m["performance"]["points"]), ("2026-12-04", "2027-03-05", 2))
+
+    def test_seuil_de_trades(self):
+        self.assertEqual(po.PALIER_TRADES_MIN, 30)
+        for n, ok in ((29, False), (30, True), (31, True)):
+            m = mesure(etat_palier_mur(compteurs__n=n))
+            self.assertEqual(m["criteres"]["trades"]["ok"], ok, n)
+            self.assertEqual(m["ok"], ok, n)
+
+    def test_trades_et_esperance_se_comptent_depuis_la_base_du_palier(self):
+        base = {"n": 10, "somme_r": 5.0, "date": "2026-12-04"}
+        e = etat_palier_mur(reel__palier__base=base, compteurs__n=40, compteurs__somme_r=11.0)       # 30 trades et +6 R depuis la base
+        m = mesure(e)
+        self.assertEqual((m["criteres"]["trades"]["valeur"], m["criteres"]["esperance"]["valeur"]), (30, 0.2))
+        self.assertTrue(m["ok"])
+        m = mesure(T.reseller(e, compteurs__n=39))                                                   # 29 depuis la base
+        self.assertFalse(m["criteres"]["trades"]["ok"])
+        m = mesure(T.reseller(e, compteurs__somme_r=5.0))                                            # 0 R depuis la base : espérance nulle
+        self.assertEqual(m["criteres"]["esperance"], {"valeur": 0.0, "seuil": 0.0, "ok": False})
+        self.assertFalse(m["ok"])
+
+    def test_esperance_strictement_positive(self):
+        for somme, ok in ((-3.0, False), (0.0, False), (0.03, True), (6.0, True)):
+            m = mesure(etat_palier_mur(compteurs__somme_r=somme))
+            self.assertEqual(m["criteres"]["esperance"]["ok"], ok, somme)
+            self.assertEqual(m["ok"], ok, somme)
+
+    def test_violations_depuis_la_base(self):
+        avant = {"date": "2026-12-03", "code": "X", "detail": ""}
+        le_jour = {"date": "2026-12-04", "code": "X", "detail": ""}
+        apres = {"date": "2027-01-04", "code": "X", "detail": ""}
+        self.assertTrue(mesure(etat_palier_mur(violations=[avant]))["ok"])                           # antérieure à la base : ne compte pas
+        for violations in ([le_jour], [apres], [avant, apres]):
+            m = mesure(etat_palier_mur(violations=violations))
+            self.assertFalse(m["criteres"]["violations"]["ok"], violations)
+            self.assertFalse(m["ok"])
+        self.assertEqual(mesure(etat_palier_mur(violations=[avant, le_jour, apres]))["criteres"]["violations"]["valeur"], 2)
+
+    def test_drawdown_maximal_du_palier(self):
+        seuil = PARAMS_REEL["disjoncteurs"]["dd_demi_risque"]
+        self.assertEqual(seuil, 0.08)
+        for dd, ok in ((0.0, True), (0.0799, True), (0.08, False), (0.12, False)):
+            m = mesure(etat_palier_mur(reel__palier__dd_max=dd))
+            self.assertEqual((m["criteres"]["drawdown"]["valeur"], m["criteres"]["drawdown"]["seuil"], m["criteres"]["drawdown"]["ok"]), (dd, 0.08, ok))
+            self.assertEqual(m["ok"], ok, dd)
+        autre = po.charger_params(prives_reel(disjoncteurs__dd_demi_risque=0.05))
+        self.assertFalse(mesure(etat_palier_mur(reel__palier__dd_max=0.06), autre)["criteres"]["drawdown"]["ok"])      # le seuil vient des paramètres
+
+    def test_performance_face_a_l_indice(self):
+        pts = lambda eq, idx: [{"d": "2026-12-04", "eq": 10000.0, "verse": 0.0, "idx": 100.0}, {"d": "2027-03-05", "eq": eq, "verse": 0.0, "idx": idx}]
+        for eq, idx, ok in ((10200.0, 102.0, True), (10200.0, 102.5, False), (10300.0, 102.0, True), (9900.0, 100.0, False)):
+            m = mesure(etat_palier_mur(historique=pts(eq, idx)))
+            self.assertEqual(m["criteres"]["indice"]["ok"], ok, (eq, idx))
+            self.assertEqual(m["ok"], ok, (eq, idx))
+        m = mesure(etat_palier_mur(historique=pts(10200.0, 102.0)))
+        self.assertEqual(m["criteres"]["indice"]["valeur"], 0.0)                                      # à égalité exacte : conforme (≥ 0)
+
+    def test_performance_indisponible(self):
+        un_point = [{"d": "2026-12-04", "eq": 10000.0, "verse": 0.0, "idx": 100.0}]
+        for hist in ([], un_point, un_point + [{"d": "2027-03-05", "eq": 10500.0, "verse": 0.0, "idx": None}]):
+            m = mesure(etat_palier_mur(historique=hist))
+            self.assertFalse(m["criteres"]["indice"]["ok"], hist)
+            self.assertIsNone(m["criteres"]["indice"]["valeur"])
+            self.assertFalse(m["performance"]["disponible"])
+            self.assertFalse(m["ok"])
+
+    def test_performance_depuis_la_base_du_palier_seulement(self):
+        avant = {"d": "2026-11-27", "eq": 9000.0, "verse": 0.0, "idx": 90.0}                        # avant la base : ignoré
+        hist = [avant, {"d": "2026-12-04", "eq": 10000.0, "verse": 0.0, "idx": 100.0}, {"d": "2027-03-05", "eq": 10500.0, "verse": 0.0, "idx": 102.0}]
+        m = mesure(etat_palier_mur(historique=hist))
+        self.assertEqual((m["performance"]["depuis"], m["performance"]["points"]), ("2026-12-04", 2))
+        self.assertTrue(m["ok"])
+        hist2 = [{"d": "2026-12-04", "eq": 10000.0, "verse": 0.0, "idx": 100.0}, {"d": "2027-01-08", "eq": 10500.0, "verse": 0.0, "idx": 130.0},
+                 {"d": "2027-03-05", "eq": 10500.0, "verse": 0.0, "idx": 100.0}]
+        self.assertTrue(mesure(etat_palier_mur(historique=hist2))["ok"])                              # chaînage : l'indice finit à +0 %, la poche à +5 %
+
+    def test_les_versements_sont_neutralises_dans_la_comparaison(self):
+        hist = [{"d": "2026-12-04", "eq": 10000.0, "verse": 0.0, "idx": 100.0}, {"d": "2027-03-05", "eq": 15000.0, "verse": 5000.0, "idx": 98.0}]
+        m = mesure(etat_palier_mur(historique=hist))                                                 # +0 % de performance réelle contre −2 % de l'indice
+        self.assertTrue(m["criteres"]["indice"]["ok"])
+        self.assertAlmostEqual(m["performance"]["ecart"], 0.02, places=3)
+
+    def test_freins_et_arret(self):
+        for modifs in ({"disjoncteur__niveau": "RISQUE_DIVISE"}, {"disjoncteur__niveau": "GEL"}, {"arret__actif": True},
+                       {"suspensions__discretionnaire__active": True}):
+            m = mesure(etat_palier_mur(**modifs))
+            self.assertFalse(m["criteres"]["freins"]["ok"], modifs)
+            self.assertFalse(m["ok"], modifs)
+        self.assertEqual(mesure(etat_palier_mur(disjoncteur__niveau="GEL"))["criteres"]["freins"]["valeur"], "GEL")
+
+    def test_sorties_en_attente_de_confirmation(self):
+        e = etat_palier_mur()
+        sig = {"seance": "2027-03-05", "raison": "TP1", "unites": 4, "prix": 110.0}
+        e["positions"]["PO-A"] = position_reelle(unites=6, a_confirmer=[sig])
+        m = mesure(po.sceller(e))
+        self.assertEqual(m["criteres"]["confirmations"], {"valeur": 1, "seuil": 0, "ok": False})
+        self.assertFalse(m["ok"])
+        e2 = etat_palier_mur()
+        e2["positions"]["PO-A"] = position_reelle()                                                   # position sans sortie en attente
+        self.assertTrue(mesure(po.sceller(e2))["ok"])
+
+    def test_dernier_palier(self):
+        e = etat_palier_mur(reel__palier__numero=3)
+        m = mesure(e)
+        self.assertEqual((m["palier"], m["suivant"], m["risque_max_suivant"], m["ok"]), (3, None, None, False))
+        self.assertEqual(criteres_ko(m), [])                                                          # toutes les conditions sont là, mais il n'y a pas de palier suivant
+
+    def test_la_mesure_ne_modifie_rien(self):
+        e = etat_palier_mur()
+        avant = copy.deepcopy(e)
+        mesure(e)
+        self.assertEqual(e, avant)
+
+    def test_la_mesure_est_dans_les_indicateurs_du_rapport(self):
+        res = evaluer(etat_reel(), SERIES_CYCLE, J[0])
+        self.assertEqual(res["indicateurs"]["reel"]["palier"]["palier"], 1)
+        self.assertEqual(res["indicateurs"]["reel"]["palier"], mesure(res["etat"]))
+
+
+class TestPasserPalier(unittest.TestCase):
+    MOTIF = "trente trades clos, espérance positive, aucune violation, poche au-dessus de l'indice"
+
+    def passer(self, etat=None, date="2027-03-08", **kw):
+        return decider(etat_palier_mur() if etat is None else etat, "PASSER_PALIER", date, **({"motif": self.MOTIF} | kw))
+
+    def test_passage_decide(self):
+        e0 = T.reseller(etat_palier_mur(), capital__cash=9800.0)                                      # −2 % depuis le plus haut
+        etat, eff = self.passer(e0)
+        self.assertEqual(etat["reel"]["palier"], {"numero": 2, "depuis": "2027-03-08", "dd_max": 0.02,
+                                                   "base": {"n": 30, "somme_r": 6.0, "date": "2027-03-08"}})
+        self.assertEqual(etat["revues"][-1], {"date": "2027-03-08", "type": "PASSER_PALIER", "motif": f"palier 1 → 2 : {self.MOTIF}"})
+        self.assertEqual(len(eff), 1)
+        self.assertTrue(eff[0].startswith("palier 2 : risque par trade jusqu'à 0,75 % de la poche. Mettre à jour reel.palier (2) "), eff)
+        self.assertIn("tant que les paramètres n'ont pas suivi, la poche est refusée", eff[0])
+        self.assertEqual(po.verifier_etat(etat), {"ok": True, "erreurs": []})
+
+    def test_la_mesure_repart_de_zero_apres_le_passage(self):
+        etat, _ = self.passer()
+        m = mesure(etat, params_reel(reel__palier=2, risque__risque_trade_pct=0.0075))
+        self.assertEqual((m["palier"], m["suivant"], m["risque_max_suivant"]), (2, 3, 0.01))
+        self.assertEqual((m["criteres"]["trades"]["valeur"], m["ok"]), (0, False))
+
+    def test_les_parametres_doivent_suivre(self):
+        etat, _ = self.passer()
+        incoh = po.controle_coherence(PARAMS_REEL, etat)
+        self.assertEqual(len(incoh), 1)
+        self.assertIn("reel.palier des paramètres (1) différent de celui de l'état (2)", incoh[0])
+        collecte = T.collecte_a(J[0], SERIES_CYCLE, tenus=("A",))
+        with self.assertRaises(po.ErreurEtat):
+            po.evaluer(PARAMS_REEL, etat, collecte)                                                    # tant que les paramètres n'ont pas suivi
+        suivi = params_reel(reel__palier=2, risque__risque_trade_pct=0.0075)
+        self.assertEqual(po.valider_params(suivi), [])
+        self.assertEqual(po.controle_coherence(suivi, etat), [])
+        res = po.evaluer(suivi, T.reseller(etat, derniere_seance=T.FIN.isoformat()), collecte)
+        self.assertEqual(res["mode_poche"], "reel")
+
+    def test_le_risque_ne_depasse_pas_le_nouveau_palier(self):
+        self.assertTrue(any("0.0075 au plus au palier 2" in e for e in po.valider_params(params_reel(reel__palier=2, risque__risque_trade_pct=0.0076))))
+
+    def test_motif_obligatoire(self):
+        refuse(self, etat_palier_mur(), {"type": "PASSER_PALIER", "date": "2027-03-08"}, "motif requis : le passage au palier suivant est une décision écrite")
+        refuse(self, etat_palier_mur(), {"type": "PASSER_PALIER", "date": "2027-03-08", "motif": "  "}, "motif requis")
+
+    def test_mesure_non_remplie_refusee_avec_les_criteres_en_defaut(self):
+        refuse(self, etat_reel(), {"type": "PASSER_PALIER", "date": "2026-12-08", "motif": "essai"},
+               "mesure du palier non remplie : trades, esperance, indice")
+        refuse(self, etat_palier_mur(compteurs__n=29), {"type": "PASSER_PALIER", "date": "2027-03-08", "motif": "essai"},
+               "mesure du palier non remplie : trades")
+        refuse(self, etat_palier_mur(disjoncteur__niveau="GEL", reel__palier__dd_max=0.2), {"type": "PASSER_PALIER", "date": "2027-03-08", "motif": "essai"},
+               "mesure du palier non remplie : drawdown, freins")
+
+    def test_pas_de_palier_au_dela_du_troisieme(self):
+        e = etat_palier_mur(reel__palier__numero=3)
+        refuse(self, e, {"type": "PASSER_PALIER", "date": "2027-03-08", "motif": "essai"},
+               "palier 3 : dernier palier ; aller au-delà demande une nouvelle conception, pas une décision", p=params_reel(reel__palier=3))
+
+    def test_aucun_passage_automatique(self):
+        """Une mesure remplie ne change jamais le palier : seules une décision écrite et des paramètres qui suivent le font."""
+        etat = etat_palier_mur(derniere_seance=T.FIN.isoformat())
+        res = po.evaluer(PARAMS_REEL, etat, T.collecte_a(J[0], SERIES_CYCLE, tenus=("A",)))
+        self.assertEqual(res["etat"]["reel"]["palier"]["numero"], 1)
+        self.assertEqual(res["etat"]["reel"]["palier"]["depuis"], "2026-12-04")
+
+    def test_le_passage_ne_touche_ni_aux_positions_ni_au_cash(self):
+        e = etat_palier_mur()
+        e["positions"]["PO-A"] = position_reelle()
+        e = po.sceller(e)
+        etat, _ = self.passer(e)
+        self.assertEqual((etat["positions"], etat["capital"]), (e["positions"], e["capital"]))
+
+
+# ═════════════════════════════ Verrous d'activation du mode réel ═════════════════════════════
+
+def etat_papier_abouti(jours=40, signaux=25, dossiers=3, sans_invalidation=0, violations=(), derniere_seance=T.FIN, positions=None, propositions=None):
+    """État papier qui franchit la porte du papier : 40 séances scannées, aucune violation, toutes les invalidations valides."""
+    e = po.etat_vide(T.PARAMS, seance=derniere_seance)
+    c = e["processus"]["compteurs"]
+    c.update({"jours_scannes": jours, "signaux": signaux, "dossiers": dossiers, "sans_invalidation": sans_invalidation})
+    e["violations"] = list(violations)
+    e["positions"] = dict(positions or {})
+    e["propositions"] = dict(propositions or {})
+    return po.sceller(e)
+
+
+def rapport_retrotest(verdict="NON_REJETEE", synthetique=False, coeur=None, poche=None, lignes=None, **modifs):
+    r = {"schema": "rapport-retrotest", "version": "0.4.0-phase4", "calcule_le": "2026-12-04T10:00:00Z",
+         "empreintes": {"retrotest": "e" * 64, "poche_offensive": poche or po._sha_fichier_courant(), "coeur": coeur or po._COEUR_EMPREINTE,
+                        "params": "f" * 64, "donnees": "1" * 64, "grille": "2" * 64},
+         "conditions": {"synthetique": synthetique, "lignes_retenues": sorted(T.UNIVERS) if lignes is None else lignes, "lignes_exclues": []},
+         "verdict": {"verdict": verdict, "raisons": []}}
+    r.update(modifs)
+    return r
+
+
+def parametres_du_passage(etat_papier, rapport, **modifs):
+    """Paramètres réels dont la décision écrite désigne exactement cet état papier et ce rapport."""
+    decision = {**DECISION, "etat_papier": etat_papier["empreinte"], "retrotest": C.empreinte(rapport)}
+    return params_reel(reel__decision=decision, **modifs)
+
+
+class TestPassageReel(unittest.TestCase):
+    def setUp(self):
+        self.papier = etat_papier_abouti()
+        self.rapport = rapport_retrotest()
+        self.p = parametres_du_passage(self.papier, self.rapport)
+
+    def passage(self, papier=None, rapport="defaut", seance="2026-12-04", p=None, **kw):
+        return po.passage_reel(p or self.p, self.papier if papier is None else papier, self.rapport if rapport == "defaut" else rapport, seance, **kw)
+
+    def codes(self, res):
+        return [r["code"] for r in res["refus"]]
+
+    def assertRefus(self, res, *codes):
+        self.assertFalse(res["ok"], res["refus"])
+        self.assertIsNone(res["etat"])
+        self.assertEqual(self.codes(res), list(codes), res["refus"])
+
+    def test_passage_accepte(self):
+        res = self.passage()
+        self.assertTrue(res["ok"], res["refus"])
+        self.assertEqual((res["refus"], res["avertissements"]), ([], []))
+        e = res["etat"]
+        self.assertEqual(po.verifier_etat(e), {"ok": True, "erreurs": []})
+        self.assertEqual((e["mode"], e["version_schema"], e["derniere_seance"], e["capital"]["cash"]), ("reel", "0.4.0", "2026-12-04", 10000.0))
+        self.assertEqual((e["positions"], e["propositions"], e["journal"], e["violations"]), ({}, {}, [], []))
+        o = e["reel"]["origine"]
+        self.assertEqual(o, {"date": "2026-12-04", "seance": "2026-12-04", "decision_empreinte": C.empreinte(self.p["reel"]["decision"]),
+                             "texte": TEXTE, "etat_papier": self.papier["empreinte"], "retrotest": C.empreinte(self.rapport),
+                             "verdict": "NON_REJETEE", "coeur": po._COEUR_EMPREINTE, "poche_offensive": po._sha_fichier_courant(), "jours_papier": 40})
+        self.assertEqual(res["empreintes"], {"etat_papier": self.papier["empreinte"], "retrotest": C.empreinte(self.rapport),
+                                             "poche_offensive": po._sha_fichier_courant(), "coeur": po._COEUR_EMPREINTE})
+        self.assertEqual(po.controle_coherence(self.p, e), [])
+        self.assertEqual(e["reel"]["palier"]["numero"], 1)
+
+    def test_le_texte_de_la_decision_est_consigne_sans_espaces_de_bordure(self):
+        p = parametres_du_passage(self.papier, self.rapport, reel__decision__texte="  " + TEXTE + "  ")
+        p["reel"]["decision"]["etat_papier"], p["reel"]["decision"]["retrotest"] = self.papier["empreinte"], C.empreinte(self.rapport)
+        self.assertEqual(self.passage(p=p)["etat"]["reel"]["origine"]["texte"], TEXTE)
+
+    def test_le_reel_demarre_a_la_seance_choisie(self):
+        res = self.passage(seance="2026-12-07")
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["etat"]["derniere_seance"], res["etat"]["reel"]["origine"]["seance"]), ("2026-12-07", "2026-12-07"))
+        self.assertEqual(res["etat"]["reel"]["palier"]["depuis"], "2026-12-07")
+        self.assertEqual(res["etat"]["reel"]["palier"]["base"]["date"], "2026-12-07")
+        self.assertEqual(self.passage(seance=dt.date(2026, 12, 7))["etat"]["derniere_seance"], "2026-12-07")      # un objet date est accepté
+
+    def test_aucun_argument_n_est_modifie(self):
+        papier, rapport, p = copy.deepcopy(self.papier), copy.deepcopy(self.rapport), copy.deepcopy(self.p)
+        self.passage()
+        self.assertEqual((self.papier, self.rapport, self.p), (papier, rapport, p))
+
+    def test_le_passage_est_deterministe(self):
+        self.assertEqual(self.passage(), self.passage())
+
+    def test_l_etat_obtenu_peut_etre_evalue(self):
+        etat = self.passage()["etat"]
+        res = po.enregistrer(self.p, etat, T.COLLECTE, T.PROP_A)
+        self.assertTrue(res["enregistree"])
+        res = po.evaluer(self.p, res["etat"], T.collecte_a(J[0], SERIES_CYCLE, tenus=("A",)))
+        self.assertEqual(T.types(res), ["ENTREE_A_CONFIRMER"])
+
+    # ── un test par code de refus ──
+
+    def test_parametres_en_mode_papier(self):
+        res = self.passage(p=T.PARAMS)
+        self.assertRefus(res, "PARAMS_INVALIDES")
+        self.assertIn("mode : « reel » requis pour le passage au réel", res["refus"][0]["detail"])
+
+    def test_parametres_invalides(self):
+        p = copy.deepcopy(self.p)
+        p["reel"]["palier"] = 7
+        res = self.passage(p=p)
+        self.assertRefus(res, "PARAMS_INVALIDES")
+        self.assertIn("reel.palier", res["refus"][0]["detail"])
+        self.assertRefus(self.passage(p=po.charger_params({**T.PRIVES, "mode": "reel", "risque": {"risque_trade_pct": 0.005}})), "PARAMS_INVALIDES")
+
+    def test_etat_papier_invalide(self):
+        for faux in (None, [], "x", {"schema": "autre"}):
+            res = self.passage(papier=faux if faux is not None else {})
+            self.assertRefus(res, "ETAT_PAPIER_INVALIDE")
+        trafique = copy.deepcopy(self.papier)
+        trafique["capital"]["cash"] = 99999.0                                                       # modifié sans rescellement
+        res = self.passage(papier=trafique)
+        self.assertRefus(res, "ETAT_PAPIER_INVALIDE")
+        self.assertIn("empreinte différente du contenu", res["refus"][0]["detail"])
+
+    def test_etat_papier_qui_n_est_pas_un_etat_papier(self):
+        res = self.passage(papier=etat_reel())
+        self.assertRefus(res, "ETAT_PAPIER_MODE")
+        self.assertIn("l'état fourni est en mode 'reel' : l'état papier est attendu", res["refus"][0]["detail"])
+
+    def test_empreinte_de_l_etat_papier_differente_de_la_decision(self):
+        autre = etat_papier_abouti(jours=41)                                                         # un autre état, d'une autre empreinte
+        res = self.passage(papier=autre)
+        self.assertRefus(res, "ETAT_PAPIER_EMPREINTE")
+        self.assertIn(autre["empreinte"], res["refus"][0]["detail"])
+
+    def test_papier_trop_court(self):
+        self.assertEqual(po.PAPIER_SEANCES_MIN, 40)
+        for jours, ok in ((39, False), (40, True), (41, True)):
+            papier = etat_papier_abouti(jours=jours)
+            res = self.passage(papier=papier, p=parametres_du_passage(papier, self.rapport))
+            self.assertEqual(res["ok"], ok, jours)
+            if not ok:
+                self.assertRefus(res, "PAPIER_TROP_COURT")
+                self.assertEqual(res["refus"][0]["detail"], "39 séance(s) scannée(s) en papier sur 40 exigées")
+
+    def test_porte_du_papier(self):
+        cas = [({"violations": [{"date": "2026-11-20", "code": "X", "detail": ""}]}, "violations"),
+               ({"dossiers": 0}, "invalidation"), ({"sans_invalidation": 1}, "invalidation"),
+               ({"signaux": 19}, "signaux"), ({"signaux": 0, "dossiers": 0}, "invalidation, signaux")]
+        for modifs, manque in cas:
+            papier = etat_papier_abouti(**modifs)
+            res = self.passage(papier=papier, p=parametres_du_passage(papier, self.rapport))
+            self.assertRefus(res, "PORTE_PAPIER")
+            self.assertEqual(res["refus"][0]["detail"], f"porte du papier non remplie : {manque}", modifs)
+        papier = etat_papier_abouti(signaux=20)
+        self.assertTrue(self.passage(papier=papier, p=parametres_du_passage(papier, self.rapport))["ok"])      # 20 signaux : la limite est atteinte
+
+    def test_rapport_de_retrotest_invalide(self):
+        cas = [None, [], "x", {}, rapport_retrotest(schema="autre"), rapport_retrotest(verdict="VALIDEE"), rapport_retrotest(verdict=None),
+               rapport_retrotest(empreintes=None), rapport_retrotest(conditions=[]), {**rapport_retrotest(), "verdict": "REJETEE"}]
+        for rapport in cas:
+            p = parametres_du_passage(self.papier, rapport if rapport is not None else {})
+            res = self.passage(rapport=rapport, p=p)
+            self.assertIn("RETROTEST_INVALIDE", self.codes(res), rapport)
+            self.assertFalse(res["ok"])
+            self.assertIn("rapport de rétro-test 'rapport-retrotest' attendu (verdict, empreintes, conditions)",
+                          [r["detail"] for r in res["refus"] if r["code"] == "RETROTEST_INVALIDE"][0])
+
+    def test_empreinte_du_rapport_differente_de_la_decision(self):
+        autre = rapport_retrotest(version="0.4.1")
+        res = self.passage(rapport=autre)                                                            # la décision désigne l'autre rapport
+        self.assertRefus(res, "RETROTEST_EMPREINTE")
+        self.assertIn(C.empreinte(autre), res["refus"][0]["detail"])
+
+    def test_retrotest_rejete(self):
+        rapport = rapport_retrotest(verdict="REJETEE")
+        res = self.passage(rapport=rapport, p=parametres_du_passage(self.papier, rapport))
+        self.assertRefus(res, "RETROTEST_REJETEE")
+        self.assertEqual(res["refus"][0]["detail"], "le rétro-test a rejeté la jambe systématique : pas de passage au réel")
+
+    def test_retrotest_non_concluant_passe_avec_un_avertissement(self):
+        rapport = rapport_retrotest(verdict="NON_CONCLUANT")
+        res = self.passage(rapport=rapport, p=parametres_du_passage(self.papier, rapport))
+        self.assertTrue(res["ok"], res["refus"])
+        self.assertEqual(res["avertissements"], ["rétro-test NON_CONCLUANT : l'absence de rejet n'est pas une preuve"])
+        self.assertEqual(res["etat"]["reel"]["origine"]["verdict"], "NON_CONCLUANT")
+
+    def test_retrotest_sur_donnees_synthetiques(self):
+        rapport = rapport_retrotest(synthetique=True)
+        res = self.passage(rapport=rapport, p=parametres_du_passage(self.papier, rapport))
+        self.assertRefus(res, "RETROTEST_SYNTHETIQUE")
+        self.assertIn("séries synthétiques", res["refus"][0]["detail"])
+
+    def test_retrotest_calcule_avec_un_autre_coeur(self):
+        rapport = rapport_retrotest(coeur="9" * 64)
+        res = self.passage(rapport=rapport, p=parametres_du_passage(self.papier, rapport))
+        self.assertRefus(res, "RETROTEST_CODE_COEUR")
+
+    def test_retrotest_calcule_avec_un_autre_fichier_de_la_poche(self):
+        rapport = rapport_retrotest(poche="9" * 64)
+        res = self.passage(rapport=rapport, p=parametres_du_passage(self.papier, rapport))
+        self.assertRefus(res, "RETROTEST_CODE_POCHE")
+        self.assertIn("relancer le rétro-test avec ce fichier", res["refus"][0]["detail"])
+        res = self.passage(rapport=rapport, p=parametres_du_passage(self.papier, rapport), empreinte_poche="9" * 64)
+        self.assertTrue(res["ok"], res["refus"])                                                     # l'empreinte du fichier qui tourne peut être fournie
+        self.assertEqual(res["etat"]["reel"]["origine"]["poche_offensive"], "9" * 64)
+
+    def test_lignes_de_l_univers_absentes_du_retrotest(self):
+        rapport = rapport_retrotest(lignes=["A", "B"])
+        res = self.passage(rapport=rapport, p=parametres_du_passage(self.papier, rapport))
+        self.assertTrue(res["ok"], res["refus"])
+        self.assertEqual(res["avertissements"], ["lignes de l'univers absentes du rétro-test : C, D, E"])
+
+    def test_seance_de_depart_invalide(self):
+        for seance in ("2026-12-05", "2026-12-25", "demain", "20261207", "2026-W50-1", "2026-12-7", None, 20261207, ""):
+            res = self.passage(seance=seance)
+            self.assertIn("SEANCE_INVALIDE", self.codes(res), seance)
+            self.assertFalse(res["ok"])
+        res = self.passage(seance="2026-12-05")
+        self.assertEqual(res["refus"][0]["detail"], "2026-12-05 n'est pas une séance Euronext Paris")
+        res = self.passage(seance="demain")
+        self.assertEqual(res["refus"][0]["detail"], "séance de départ : AAAA-MM-JJ attendu")
+
+    def test_seance_de_depart_anterieure_a_la_fin_du_papier(self):
+        res = self.passage(seance="2026-12-03")
+        self.assertRefus(res, "SEANCE_ANTERIEURE")
+        self.assertEqual(res["refus"][0]["detail"], "séance de départ 2026-12-03 antérieure à la fin du papier (2026-12-04)")
+        self.assertTrue(self.passage(seance="2026-12-04")["ok"])                                     # le jour même : accepté
+
+    def test_tous_les_refus_sont_listes_ensemble(self):
+        papier = etat_papier_abouti(jours=10, signaux=0)
+        rapport = rapport_retrotest(verdict="REJETEE", synthetique=True, coeur="9" * 64, poche="9" * 64)
+        res = self.passage(papier=papier, rapport=rapport, seance="2026-12-05")                      # décision écrite sur d'autres empreintes
+        self.assertEqual(self.codes(res), ["ETAT_PAPIER_EMPREINTE", "PAPIER_TROP_COURT", "PORTE_PAPIER", "RETROTEST_EMPREINTE", "RETROTEST_REJETEE",
+                                           "RETROTEST_SYNTHETIQUE", "RETROTEST_CODE_COEUR", "RETROTEST_CODE_POCHE", "SEANCE_INVALIDE"])
+        self.assertFalse(res["ok"])
+        self.assertIsNone(res["etat"])
+
+    def test_les_parametres_invalides_arretent_le_controle(self):
+        res = self.passage(papier={}, rapport=None, seance="demain", p=T.PARAMS)
+        self.assertEqual(self.codes(res), ["PARAMS_INVALIDES"])
+
+    def test_positions_du_papier_non_reprises(self):
+        pos = {"PO-A": T.position("A", unites=5), "PO-B": T.position("B", unites=3)}
+        papier = etat_papier_abouti(positions=pos, propositions={"PA-C": T.proposition_en_attente("C")})
+        res = self.passage(papier=papier, p=parametres_du_passage(papier, self.rapport))
+        self.assertTrue(res["ok"], res["refus"])
+        self.assertEqual(res["etat"]["positions"], {})
+        self.assertEqual(res["etat"]["propositions"], {})
+        self.assertEqual(res["avertissements"], [
+            "positions du papier non reprises (le réel démarre à plat, aucune exécution simulée n'est convertie) : A, B",
+            "1 proposition(s) du papier en attente non reprise(s) : à enregistrer de nouveau si elles restent valables"])
+
+    def test_les_avertissements_se_cumulent(self):
+        rapport = rapport_retrotest(verdict="NON_CONCLUANT", lignes=["A"])
+        res = self.passage(rapport=rapport, p=parametres_du_passage(self.papier, rapport))
+        self.assertEqual(len(res["avertissements"]), 2)
+
+
+# ═════════════════════════════ Rapport, ordres et notifications du mode réel ═════════════════════════════
+
+def apres_cloture():
+    """Un trade complet clos (TP1 puis stop relevé), toutes les sorties confirmées, évalué le lendemain de la clôture."""
+    series = T.scenario(T.LIGNES_CYCLE + [(2.0, 2.2, 1.9, 2.1)])
+    etat = derouler_reel(position_ouverte(), series, J[:4])[0]
+    etat, _ = decider(etat, "CONFIRMER_VENTE", J[3], id=PID, unites=11, prix=88.698, frais=1.0)
+    etat, _ = decider(etat, "CONFIRMER_VENTE", J[3], id=PID, unites=12, prix=85.99, frais=1.0)
+    return evaluer(etat, series, J[4])
+
+
+def contient(tc, texte, *fragments):
+    for f in fragments:
+        tc.assertIn(f, texte)
+
+
+class TestRapportReel(unittest.TestCase):
+    def assertPropre(self, texte):
+        self.assertNotIn("[[AGENT", texte)
+        for interdit in ("None", "nan", "inf", "{", "}"):
+            self.assertNotIn(interdit, texte)
+
+    def test_proposition_a_confirmer(self):
+        res = evaluer(ETAT_PROP, SERIES_CYCLE, J[0])
+        r = po.rapport(PARAMS_REEL, res)
+        contient(self, r, "**Poche offensive — RÉEL (palier 1)** · séance du 07/12/2026 · mode OFFICIEL · run n° 2",
+                 "*Ce programme ne passe aucun ordre : vous passez les ordres chez le courtier et vous les confirmez. Le rapport ne décrit que "
+                 "ce que vous avez confirmé.*",
+                 "**Alertes**", "- **1 achat(s) à confirmer** s'ils ont été exécutés (voir « À confirmer »).",
+                 "**Positions détenues (0)** (titres confirmés par vous)", "**À confirmer** (ce que le moteur attend de vous)",
+                 f"- ACHAT A ({PID}) : 23 titre(s), limite 85,30 €, valable du 07/12 au 08/12. Exécuté : CONFIRMER_ACHAT avec le prix et les frais "
+                 "réels ; non exécuté : rien à confirmer.",
+                 "- 07/12 · Achat à confirmer · A : 23 titre(s), limite 85,30 €, valable jusqu'au 08/12",
+                 "**À avoir en place avant l'ouverture du 08/12**",
+                 "- ACHAT A (systematique) : 23 titre(s), limite 85,30 € (référence 84,88 €), valable du 07/12 au 08/12 ; dès l'exécution : stop 83,22 €",
+                 "**Exécution réelle** : 0 entrée(s) confirmée(s), écart moyen n.d. ; 0 sortie(s) signalée(s) confirmée(s), écart moyen n.d. "
+                 "(positif : défavorable) ; sorties hors signal : 0",
+                 "**Palier 1** depuis le 04/12/2026 (risque par trade : 0,50 % au plus) · mesure du palier suivant : trades 0/30 ✗ · espérance n.d. "
+                 "(> 0) ✗ · 0 violation(s) (0 exigée) ✓ · drawdown max 0,0 % (< 8 %) ✓ · face à l'indice n.d. (≥ 0) ✗ · freins NORMAL ✓ · "
+                 "0 sortie(s) en attente ✓ → mesure non remplie.",
+                 "**Plafond de la poche** : valeur 10 000 €, apports nets 10 000 €, plafond déclaré 20 000 €.",
+                 "*Analyse, pas conseil réglementé. Ce programme ne passe aucun ordre ; il ne connaît que ce que vous confirmez.*")
+        self.assertNotIn("simulé", r.lower())
+        self.assertPropre(r)
+
+    def test_sortie_a_confirmer_et_stop_a_relever(self):
+        res = derouler_reel(position_ouverte(), SERIES_CYCLE, J[:2])[1][-1]
+        r = po.rapport(PARAMS_REEL, res)
+        contient(self, r, "- **1 sortie(s) signalée(s) à confirmer** : le moteur ne les considère pas exécutées tant que vous ne les avez pas confirmées.",
+                 "- 1 stop(s) natif(s) sous le stop requis : à relever chez le courtier.",
+                 "| Ligne | Jambe | Titres | Entrée | Cours | Stop requis | Stop natif | TP1 | R latent | Séances |",
+                 "| A | systematique | 23 | 85,05 | 88,86 | 86,00 | 83,22 | pris | +2,09 R | 2 |",
+                 f"- VENTE A ({PID}) : TP1, 11 titre(s), prix attendu 88,70 €, signalée le 08/12. CONFIRMER_VENTE avec le prix et les frais réels, "
+                 "ou SORTIE_NON_EXECUTEE.",
+                 f"- STOP A ({PID}) : stop natif à 83,22 €, stop requis 86,00 € ; relever puis CONFIRMER_STOP.",
+                 "08/12 · Objectif TP1 atteint · A : en séance", "08/12 · Vente à confirmer · A : TP1 : 11 titre(s) à vendre (prix attendu 88,70 €)",
+                 "08/12 · Stop natif à relever · A : stop natif 83,22 € → 86,00 €",
+                 "- A : 23 titre(s) détenu(s), stop natif à 86,00 €", "1 sortie(s) en attente ✗")
+        self.assertPropre(r)
+
+    def test_stop_natif_absent(self):
+        res = derouler_reel(position_ouverte(stop_natif=None), SERIES_CYCLE, J[:3])[1][-1]
+        r = po.rapport(PARAMS_REEL, res)
+        contient(self, r, "- **1 position(s) sans stop natif confirmé** : une position sans stop chez le courtier n'est pas protégée.",
+                 "| A | systematique | 23 | 85,05 | 88,86 | 86,00 | ABSENT | pris | +2,09 R | 3 |",
+                 f"- STOP A ({PID}) : aucun stop natif confirmé ; poser l'ordre à 86,00 € puis CONFIRMER_STOP.",
+                 "09/12 · Vente toujours à confirmer · A : TP1 du 08/12 : 11 titre(s) à vendre, toujours sans confirmation",
+                 "09/12 · Stop natif absent · A : stop natif à poser à 86,00 €", "1/2 violations ce mois-ci", "1 violation(s) (0 exigée) ✗")
+        self.assertPropre(r)
+
+    def test_apres_la_cloture(self):
+        res = apres_cloture()
+        r = po.rapport(PARAMS_REEL, res)
+        contient(self, r, "**Positions détenues (0)** (titres confirmés par vous)", "Aucune position.", "Rien à confirmer.", "Rien à placer.",
+                 "| Trades clos | 1 | 1 | 0 |", "**Derniers trades clos**", "| A | systematique | 07/12 à 85,05 | 10/12 à ", "| STOP |",
+                 "0 sortie(s) en attente ✓", "2 sortie(s) signalée(s) confirmée(s), écart moyen ")
+        self.assertNotIn("**Alertes**", r)                                                            # aucune alerte : la section n'est pas écrite
+        self.assertPropre(r)
+
+    def test_plafond_depasse(self):
+        res = evaluer(T.reseller(ETAT_PROP, capital__cash=25000.0, capital__hwm=25000.0), SERIES_CYCLE, J[0])
+        r = po.rapport(PARAMS_REEL, res)
+        contient(self, r, "- **Plafond dépassé** : poche 25 000 € (apports nets 10 000 €) pour un plafond déclaré de 20 000 € ; aucun versement n'est accepté.",
+                 "**Plafond de la poche** : valeur 25 000 €, apports nets 10 000 €, plafond déclaré 20 000 €.")
+        self.assertTrue(res["indicateurs"]["reel"]["plafond"]["depasse"])
+        sous = po.rapport(PARAMS_REEL, evaluer(ETAT_PROP, SERIES_CYCLE, J[0]))
+        self.assertNotIn("Plafond dépassé", sous)
+
+    def test_plafond_atteint_sans_depassement(self):
+        res = evaluer(T.reseller(ETAT_PROP, capital__cash=20000.0, capital__hwm=20000.0), SERIES_CYCLE, J[0])
+        self.assertFalse(res["indicateurs"]["reel"]["plafond"]["depasse"])                            # égal au plafond : pas un dépassement
+        res = evaluer(T.reseller(ETAT_PROP, capital__cash=20000.01, capital__hwm=20000.01), SERIES_CYCLE, J[0])
+        self.assertTrue(res["indicateurs"]["reel"]["plafond"]["depasse"])
+
+    def test_mesure_du_palier_remplie_reste_une_decision(self):
+        res = evaluer(etat_palier_mur(derniere_seance=T.FIN.isoformat()), SERIES_CYCLE, J[0])
+        self.assertTrue(res["indicateurs"]["reel"]["palier"]["ok"])
+        contient(self, po.rapport(PARAMS_REEL, res), "→ mesure remplie : le passage au palier suivant reste votre décision (PASSER_PALIER), "
+                 "jamais automatique.", "trades 30/30 ✓")
+        p3 = params_reel(reel__palier=3, risque__risque_trade_pct=0.01)
+        res3 = evaluer(etat_palier_mur(reel__palier__numero=3, derniere_seance=T.FIN.isoformat()), SERIES_CYCLE, J[0], p=p3)
+        contient(self, po.rapport(p3, res3), "**Palier 3** depuis le 04/12/2026 (risque par trade : 1,00 % au plus)", "→ dernier palier.")
+
+    def test_le_papier_n_a_aucune_section_reelle(self):
+        res = po.evaluer(T.PARAMS, T.etat_a_fin(T.PROP_A), T.collecte_a(J[0], SERIES_CYCLE, tenus=("A",)))
+        r = po.rapport(T.PARAMS, res)
+        for interdit in ("RÉEL", "Exécution réelle", "Plafond de la poche", "À confirmer", "Palier", "stop natif", "Stop natif"):
+            self.assertNotIn(interdit, r)
+        self.assertIn("**Poche offensive — SIMULATION (papier)**", r)
+        self.assertNotIn("reel", res["indicateurs"])
+        self.assertNotIn("a_confirmer", res["ordres"])
+
+    def test_aucun_texte_degrade_sur_tout_un_cycle(self):
+        for natif in (83.22, None):
+            etat, res = derouler_reel(position_ouverte(stop_natif=natif), T.scenario(T.LIGNES_CYCLE + [(2.0, 2.2, 1.9, 2.1)]), J[:5])
+            for r in res:
+                self.assertPropre(po.rapport(PARAMS_REEL, r))
+                for n in po.composer_notifications(r):
+                    self.assertLess(len(n["push"]), 200)
+                    self.assertNotIn("€", n["push"])
+
+
+class TestOrdresReel(unittest.TestCase):
+    def test_positions_et_confirmations(self):
+        res = derouler_reel(position_ouverte(), SERIES_CYCLE, J[:2])[1][-1]
+        pos = res["ordres"]["positions"][0]
+        self.assertEqual((pos["id"], pos["cle"], pos["unites"], pos["stop_natif"], pos["stop"], pos["tp1"], pos["vente_a_l_ouverture"]),
+                         (PID, "A", 23, 83.22, STOP_J2, None, None))
+        self.assertEqual(pos["a_confirmer"], [{"seance": "2026-12-08", "raison": "TP1", "unites": 11, "prix": round(TP1, 6)}])
+        self.assertEqual(pos["unites"], po.unites_detenues(res["etat"]["positions"][PID]))
+        self.assertAlmostEqual(pos["r_latent"], (res["etat"]["positions"][PID]["dernier_cours"] - OUVERTURE_J1) / R_UNIT, places=3)
+
+    def test_le_papier_n_a_ni_stop_natif_ni_confirmation(self):
+        res = po.evaluer(T.PARAMS, T.etat_a_fin(T.PROP_A), T.collecte_a(J[0], SERIES_CYCLE, tenus=("A",)))
+        pos = res["ordres"]["positions"][0]
+        self.assertNotIn("stop_natif", pos)
+        self.assertNotIn("a_confirmer", pos)
+        self.assertEqual(sorted(res["ordres"]), ["achats", "positions"])
+
+    def test_objectif_a_poser_tant_qu_il_n_est_pas_pris(self):
+        res = evaluer(position_ouverte(), SERIES_CYCLE, J[0])
+        pos = res["ordres"]["positions"][0]
+        self.assertEqual(pos["tp1"]["unites"], 11)
+        self.assertAlmostEqual(pos["tp1"]["prix"], TP1, places=6)
+
+    def test_les_achats_en_attente_apres_la_fenetre_ne_sont_plus_des_ordres(self):
+        etat = evaluer(ETAT_PROP, SERIES_CYCLE, J[0])["etat"]
+        res = evaluer(etat, SERIES_CYCLE, J[1])
+        self.assertEqual(res["ordres"]["achats"], [])
+        paper = po.evaluer(T.PARAMS, T.etat_a_fin(T.PROP_A), T.collecte_a(J[0], SERIES_CYCLE, tenus=("A",)))
+        self.assertEqual(paper["ordres"]["achats"], [])                                              # papier : exécutée à l'ouverture, plus d'ordre
+
+
+class TestNotificationsReel(unittest.TestCase):
+    C = "2026-12-08T17:00:00+00:00"
+
+    def ev(self, type_, cle="A", detail="x", **donnees):
+        return po._evenement("2026-12-08", type_, cle, detail, donnees, self.C)
+
+    def test_chaque_type_du_reel_a_son_texte(self):
+        self.assertEqual(T.EVENEMENTS_DU_REEL, {"ENTREE_A_CONFIRMER", "ENTREE_NON_CONFIRMEE", "SORTIE_A_CONFIRMER", "CONFIRMATION_ATTENDUE",
+                                                "STOP_NATIF_ABSENT", "STOP_A_RELEVER"})
+        self.assertTrue(T.EVENEMENTS_DU_REEL <= po.EVENEMENTS_NOTIFIES)
+        cas = {"ENTREE_A_CONFIRMER": self.ev("ENTREE_A_CONFIRMER", id="PO-x"), "ENTREE_NON_CONFIRMEE": self.ev("ENTREE_NON_CONFIRMEE", id="PO-x"),
+               "SORTIE_A_CONFIRMER": self.ev("SORTIE_A_CONFIRMER", raison="TP1", unites=11, prix=88.7, id="PO-x"),
+               "CONFIRMATION_ATTENDUE": self.ev("CONFIRMATION_ATTENDUE", raison="TP1", unites=11, depuis="2026-12-08", id="PO-x"),
+               "STOP_NATIF_ABSENT": self.ev("STOP_NATIF_ABSENT", id="PO-x", stop=83.22, violation=False),
+               "STOP_A_RELEVER": self.ev("STOP_A_RELEVER", id="PO-x", natif=83.22, requis=86.0)}
+        self.assertEqual(set(cas), T.EVENEMENTS_DU_REEL)
+        for type_, ev in cas.items():
+            self.assertTrue(ev["notifier"], type_)
+            self.assertIn(type_, po.LIBELLES_EVENEMENTS)
+            push, message = po._texte_notification(ev, True)
+            self.assertLess(len(f"[{ev['id']}] " + push), 200, type_)
+            self.assertNotIn("€", push, type_)
+            self.assertNotIn("None", push + message, type_)
+            self.assertTrue(message.startswith(f"**PO · {po.LIBELLES_EVENEMENTS[type_]} · A** (séance du 08/12/2026, réf. {ev['id']})"), type_)
+            self.assertTrue(message.endswith("*Ce programme ne passe aucun ordre : les ordres et leur confirmation sont les vôtres. Analyse, pas conseil réglementé.*"))
+
+    def test_textes_precis(self):
+        push, msg = po._texte_notification(self.ev("ENTREE_A_CONFIRMER", detail="23 titre(s)", id="PO-x"), True)
+        self.assertEqual(push, "PO A : achat à confirmer s'il a été exécuté ; sinon l'ordre reste actif jusqu'à son terme.")
+        self.assertIn("`decision --type CONFIRMER_ACHAT --id PO-x`", msg)
+        push, msg = po._texte_notification(self.ev("ENTREE_NON_CONFIRMEE", id="PO-x"), True)
+        self.assertEqual(push, "PO A : proposition expirée sans confirmation ; retirer l'ordre d'achat s'il est encore actif.")
+        self.assertIn("Un achat exécuté et non confirmé n'est pas suivi par le moteur (ni stop, ni sortie, ni R).", msg)
+        push, msg = po._texte_notification(self.ev("SORTIE_A_CONFIRMER", raison="STOP", id="PO-x"), True)
+        self.assertEqual(push, "PO A : vente à confirmer (STOP). Voir le rapport.")
+        self.assertIn("`decision --type CONFIRMER_VENTE --id PO-x`", msg)
+        self.assertIn("`SORTIE_NON_EXECUTEE` (violation)", msg)
+        push, msg = po._texte_notification(self.ev("CONFIRMATION_ATTENDUE", depuis="2026-12-04", id="PO-x"), True)
+        self.assertEqual(push, "PO A : vente signalée le 04/12, toujours sans confirmation.")
+        push, msg = po._texte_notification(self.ev("STOP_NATIF_ABSENT", id="PO-x", violation=True), True)
+        self.assertEqual(push, "PO A : aucun stop natif confirmé : violation enregistrée.")
+        push, msg = po._texte_notification(self.ev("STOP_NATIF_ABSENT", id="PO-x", violation=False), True)
+        self.assertEqual(push, "PO A : aucun stop natif confirmé ; à poser avant l'ouverture.")
+        self.assertIn("`decision --type CONFIRMER_STOP --id PO-x --niveau …`", msg)
+        push, msg = po._texte_notification(self.ev("STOP_A_RELEVER", id="PO-x"), True)
+        self.assertEqual(push, "PO A : stop natif à relever chez le courtier.")
+        self.assertIn("Une alerte, pas une violation.", msg)
+
+    def test_la_sortie_decidee_se_dit_autrement_en_reel(self):
+        ev = self.ev("SORTIE_PLANIFIEE", detail="REVUE")
+        self.assertEqual(po._texte_notification(ev, True)[0], "PO A : sortie décidée, à passer pour la prochaine ouverture.")
+        self.assertEqual(po._texte_notification(ev, False)[0], "PO A : sortie décidée, exécutée à la prochaine ouverture.")
+
+    def test_les_pieds_de_page_different(self):
+        ev = self.ev("ENTREE_ANNULEE", detail="ANNULEE_ECART")
+        self.assertTrue(po._texte_notification(ev, False)[1].endswith("*Aucun ordre n'a été passé. Simulation. Analyse, pas conseil réglementé.*"))
+        self.assertTrue(po._texte_notification(ev, True)[1].endswith("*Ce programme ne passe aucun ordre : les ordres et leur confirmation sont les vôtres. "
+                                                                    "Analyse, pas conseil réglementé.*"))
+
+    def test_le_texte_depend_du_mode_de_la_poche(self):
+        res = evaluer(ETAT_PROP, SERIES_CYCLE, J[0])
+        n = po.composer_notifications(res)
+        self.assertEqual(len(n), 1)
+        self.assertTrue(n[0]["push"].startswith(f"[{res['a_envoyer'][0]['id']}] PO A : achat à confirmer"))
+        self.assertTrue(n[0]["message"].endswith("Analyse, pas conseil réglementé.*"))
+        self.assertNotIn("Simulation", n[0]["message"])
+        paper = po.composer_notifications(po.evaluer(T.PARAMS, T.etat_a_fin(T.PROP_A), T.collecte_a(J[0], SERIES_CYCLE, tenus=("A",))))
+        self.assertIn("achat simulé exécuté", paper[0]["push"])
+        self.assertIn("Simulation", paper[0]["message"])
+        self.assertNotIn("(Phase 5)", paper[0]["message"])
+        self.assertIn("Simulation : rien à reproduire chez le courtier", paper[0]["message"])
+
+    def test_notification_d_une_proposition_enregistree(self):
+        rec = ETAT_PROP["propositions"][PID]
+        n = po.notification_proposition(rec, True)
+        self.assertEqual(n["id"], PID)
+        self.assertEqual(n["push"], f"[{PID}] PO A : proposition d'achat enregistrée, ordre à placer avant l'ouverture du 07/12. Voir le dossier.")
+        self.assertIn("valable jusqu'au 08/12 inclus.", n["message"])
+        self.assertTrue(n["message"].endswith("*Ce programme ne passe aucun ordre : l'ordre et sa confirmation (CONFIRMER_ACHAT) sont les vôtres. "
+                                              "Analyse, pas conseil réglementé.*"))
+        p = po.notification_proposition(rec, False)
+        self.assertIn("proposition d'achat enregistrée (simulation), ordre à placer", p["push"])
+        self.assertTrue(p["message"].endswith("*Aucun ordre n'a été passé. Simulation. Analyse, pas conseil réglementé.*"))
+
+    def test_dossier_enregistre_en_reel(self):
+        dossier = T.dossier_de()
+        cp = T.contre_passe_de(dossier)
+        res = po.enregistrer_dossier(PARAMS_REEL, etat_reel(), T.COLLECTE, dossier, cp)
+        self.assertIsNotNone(res["enregistree"], res["verification"])
+        texte = po.rendre_dossier(PARAMS_REEL, res["verification"], dossier, cp)
+        self.assertIn(po.LIBELLES_ISSUES_REEL["ENREGISTREE"], texte)
+        self.assertIn("ENREGISTRÉE (ordre d'achat à passer par vous ; à confirmer une fois exécuté)", texte)
+        self.assertTrue(texte.endswith("*Analyse, pas conseil réglementé. Le code n'a passé aucun ordre ni ouvert aucun lien : les ordres sont les vôtres.*"))
+        papier = po.enregistrer_dossier(T.PARAMS, T.etat_a_fin(), T.COLLECTE, dossier, cp)
+        texte_papier = po.rendre_dossier(T.PARAMS, papier["verification"], dossier, cp)
+        self.assertIn(po.LIBELLES_ISSUES["ENREGISTREE"], texte_papier)
+        self.assertTrue(texte_papier.endswith("*Simulation. Analyse, pas conseil réglementé. Le code n'a passé aucun ordre ni ouvert aucun lien.*"))
+
+
+# ═════════════════════════════ Commandes du mode réel (processus de bout en bout) ═════════════════════════════
+
+class TestCommandesReel(T._AideCommandes, unittest.TestCase):
+    """Les commandes comme l'agent les lance : fichiers JSON en entrée, fichiers et code de sortie en retour."""
+
+    def setUp(self):
+        super().setUp()
+        self.sortie = os.path.join(self.d, "sortie")
+        self.etat = os.path.join(self.sortie, "etat_poche.json")
+        self.papier, self.rapport = etat_papier_abouti(), rapport_retrotest()
+        self.f_papier = self.ecrire("papier.json", self.papier)
+        self.f_rapport = self.ecrire("rapport.json", self.rapport)
+        self.definir_params(self.papier, self.rapport)
+
+    def ecrire(self, nom, doc):
+        chemin = os.path.join(self.d, nom)
+        with open(chemin, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        return chemin
+
+    def definir_params(self, papier, rapport, **modifs):
+        """Paramètres réels dont la décision désigne ce papier et ce rapport ; ils remplacent les paramètres papier du parent."""
+        self.prives = prives_reel(reel__decision={**DECISION, "etat_papier": papier["empreinte"], "retrotest": C.empreinte(rapport)}, **modifs)
+        self.ecrire("params.json", self.prives)
+        self.h_params = C.empreinte(self.prives)
+
+    def fichier(self, nom):
+        return os.path.join(self.sortie, nom)
+
+    def passage(self, attendu=0, seance="2026-12-04", **surcharge):
+        code, out = self.lancer("passage-reel", *self.communs(etat=False, **surcharge), "--etat-papier", self.f_papier,
+                                "--retrotest", self.f_rapport, "--seance", seance, "--sortie", self.sortie)
+        self.assertEqual(code, attendu, out)
+        return json.loads(out)
+
+    def enregistrer(self):
+        code, out = self.lancer("enregistrer-proposition", *self.communs(), "--collecte", self.collecte, "--dossier", self.dossier,
+                                "--contre-passe", self.contre_passe, "--sortie", self.sortie)
+        self.assertEqual(code, 0, out)
+        return json.loads(out)
+
+    def collecte_du(self, d, **kw):
+        return self.ecrire(f"collecte_{d.isoformat()}.json", T.collecte_a(d, SERIES_CYCLE, **kw))
+
+    def evaluer(self, d, attendu=0, **kw):
+        code, out = self.lancer("evaluer", *self.communs(), "--collecte", self.collecte_du(d, **kw), "--sortie", self.sortie)
+        self.assertEqual(code, attendu, out)
+        return json.loads(out)
+
+    def decision(self, type_, date, attendu=0, **options):
+        argv = ["decision", *self.communs(), "--type", type_, "--date", date, "--sortie", self.sortie]
+        for nom, valeur in options.items():
+            argv += ["--" + nom.replace("_", "-"), str(valeur)]
+        code, out = self.lancer(*argv)
+        self.assertEqual(code, attendu, out)
+        return json.loads(out)
+
+    def pret(self):
+        """Réel activé et proposition enregistrée à la clôture du 04/12 ; renvoie l'identifiant de la proposition."""
+        self.passage()
+        return self.enregistrer()["id"]
+
+    def acheter(self, pid, date="2026-12-07", **options):
+        return self.decision("CONFIRMER_ACHAT", date, id=pid, **{"unites": 23, "prix": 85.046, "frais": 1, "stop_natif": 83.22, **options})
+
+    # ───────────── activation ─────────────
+
+    def test_empreinte_document(self):
+        def empreinte(chemin, *plus):
+            code, out = self.lancer("empreinte-document", "--fichier", chemin, "--coeur", T.CHEMIN_COEUR, *plus)
+            return code, json.loads(out)
+        self.assertEqual(empreinte(self.f_papier), (0, {"empreinte": self.papier["empreinte"]}))
+        self.assertEqual(empreinte(self.f_rapport), (0, {"empreinte": C.empreinte(self.rapport)}))
+        autre = os.path.join(self.d, "rapport_indente.json")                    # même contenu, autre présentation : même empreinte
+        with open(autre, "w", encoding="utf-8") as f:
+            json.dump(self.rapport, f, indent=4, sort_keys=True, ensure_ascii=False)
+        self.assertEqual(empreinte(autre), (0, {"empreinte": C.empreinte(self.rapport)}))
+        self.assertEqual(empreinte(self.f_papier, "--empreinte-coeur", self.h_coeur)[0], 0)
+        self.assertEqual(empreinte(self.f_papier, "--empreinte-coeur", "0" * 64)[0], 3)
+
+    def test_empreinte_document_entree_illisible(self):
+        for contenu in ("", "pas du json", "{", "[1, 2"):
+            chemin = os.path.join(self.d, "illisible.json")
+            with open(chemin, "w", encoding="utf-8") as f:
+                f.write(contenu)
+            code, out = self.lancer("empreinte-document", "--fichier", chemin, "--coeur", T.CHEMIN_COEUR)
+            self.assertEqual(code, 5, contenu)
+            self.assertIn("illisible", json.loads(out)["erreur"])
+        code, out = self.lancer("empreinte-document", "--fichier", os.path.join(self.d, "absent.json"), "--coeur", T.CHEMIN_COEUR)
+        self.assertEqual(code, 5)
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _ = self.lancer("empreinte-document")
+        self.assertEqual(code, 2)
+
+    def test_passage_accepte(self):
+        r = self.passage()
+        self.assertEqual((r["ok"], r["refus"], r["avertissements"]), (True, [], []))
+        self.assertEqual(r["empreintes"], {"etat_papier": self.papier["empreinte"], "retrotest": C.empreinte(self.rapport),
+                                           "poche_offensive": po._sha_fichier_courant(), "coeur": po._COEUR_EMPREINTE})
+        self.assertEqual(sorted(os.listdir(self.sortie)), ["etat_poche.json", "passage_reel.json"])
+        self.assertTrue(T.lire(self.etat, "ascii").isascii())
+        etat = T.lire_json(self.etat, "ascii")
+        self.assertEqual((etat["mode"], etat["version_schema"], etat["derniere_seance"]), ("reel", "0.4.0", "2026-12-04"))
+        self.assertEqual((etat["positions"], etat["propositions"], etat["capital"]["cash"]), ({}, {}, 10000.0))
+        self.assertEqual(r["empreinte_etat"], etat["empreinte"])
+        self.assertEqual(etat["reel"]["origine"]["etat_papier"], self.papier["empreinte"])
+        compte_rendu = T.lire_json(self.fichier("passage_reel.json"))
+        self.assertEqual(sorted(compte_rendu), ["avertissements", "empreintes", "ok", "refus"])
+        self.assertTrue(compte_rendu["ok"])
+        code, out = self.lancer("verifier-etat", "--etat", self.etat, "--coeur", T.CHEMIN_COEUR)
+        self.assertEqual((code, json.loads(out)), (0, {"ok": True, "erreurs": []}))
+
+    def test_passage_refuse_n_ecrit_aucun_etat(self):
+        court = etat_papier_abouti(jours=10)
+        self.f_papier = self.ecrire("papier.json", court)
+        self.definir_params(court, self.rapport)
+        r = self.passage(attendu=1)
+        self.assertEqual((r["ok"], [x["code"] for x in r["refus"]], r["empreinte_etat"]), (False, ["PAPIER_TROP_COURT"], None))
+        self.assertEqual(os.listdir(self.sortie), ["passage_reel.json"])                # le compte rendu du refus, aucun état
+        compte_rendu = T.lire_json(self.fichier("passage_reel.json"))
+        self.assertEqual((compte_rendu["ok"], compte_rendu["refus"]), (False, r["refus"]))
+        self.assertNotIn("etat", compte_rendu)
+
+    def test_passage_avec_des_parametres_papier_est_refuse(self):
+        self.ecrire("params.json", T.PRIVES)
+        self.h_params = C.empreinte(T.PRIVES)
+        r = self.passage(attendu=1)
+        self.assertEqual([x["code"] for x in r["refus"]], ["PARAMS_INVALIDES"])
+        self.assertFalse(os.path.exists(self.etat))
+
+    def test_passage_seance_invalide(self):
+        for seance in ("20261204", "2026-W49-5", "2026-12-4", "04/12/2026", ""):
+            r = self.passage(attendu=1, seance=seance)
+            self.assertEqual([x["code"] for x in r["refus"]], ["SEANCE_INVALIDE"], seance)
+        self.assertEqual(os.listdir(self.sortie), ["passage_reel.json"])
+
+    def test_passage_n_ecrase_aucun_etat_existant(self):
+        """Un second passage dans le même dossier remettrait à plat l'état réel suivi : refusé, l'état reste octet pour octet."""
+        self.passage()
+        pid = self.enregistrer()["id"]
+        self.acheter(pid)
+        avant = T.lire(self.etat, "ascii")
+        r = self.passage(attendu=1)
+        self.assertEqual([x["code"] for x in r["refus"]], ["DESTINATION_OCCUPEE"])
+        self.assertIsNone(r["empreinte_etat"])
+        self.assertEqual(T.lire(self.etat, "ascii"), avant)
+        self.assertEqual(len(json.loads(avant)["positions"]), 1)
+        self.assertFalse(T.lire_json(self.fichier("passage_reel.json"))["ok"])
+        # le dossier de l'état papier lui-même est protégé de la même façon : l'état papier, preuve du passage, n'est pas détruit
+        dossier_papier = os.path.join(self.d, "papier")
+        os.makedirs(dossier_papier)
+        chemin = os.path.join(dossier_papier, "etat_poche.json")
+        with open(chemin, "w", encoding="utf-8") as f:
+            json.dump(self.papier, f)
+        self.f_papier = chemin
+        self.sortie = dossier_papier
+        self.assertEqual([x["code"] for x in self.passage(attendu=1)["refus"]], ["DESTINATION_OCCUPEE"])
+        self.assertEqual(T.lire_json(chemin), self.papier)
+
+    def test_passage_un_refus_du_fond_passe_avant_la_destination(self):
+        """Les motifs du fond restent ceux qui s'affichent, même quand la destination est aussi occupée."""
+        self.passage()
+        court = etat_papier_abouti(jours=10)
+        self.f_papier = self.ecrire("papier.json", court)
+        self.definir_params(court, self.rapport)
+        self.assertEqual([x["code"] for x in self.passage(attendu=1)["refus"]], ["PAPIER_TROP_COURT"])
+
+    def test_passage_empreintes_et_arguments(self):
+        r = self.lancer("passage-reel", *self.communs(etat=False, empreinte_params="0" * 64), "--etat-papier", self.f_papier,
+                        "--retrotest", self.f_rapport, "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(r[0], 2)
+        self.assertIn("paramètres refusés", json.loads(r[1])["erreur"])
+        r = self.lancer("passage-reel", *self.communs(etat=False, empreinte_coeur="0" * 64), "--etat-papier", self.f_papier,
+                        "--retrotest", self.f_rapport, "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(r[0], 3)
+        r = self.lancer("passage-reel", *self.communs(etat=False), "--etat-papier", self.f_papier,
+                        "--retrotest", os.path.join(self.d, "absent.json"), "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(r[0], 5)
+        r = self.lancer("passage-reel", *self.communs(etat=False), "--etat-papier", os.path.join(self.d, "absent.json"),
+                        "--retrotest", self.f_rapport, "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(r[0], 5)
+        with contextlib.redirect_stderr(io.StringIO()):
+            r = self.lancer("passage-reel", *self.communs(etat=False), "--etat-papier", self.f_papier, "--retrotest", self.f_rapport,
+                            "--sortie", self.sortie)
+        self.assertEqual(r[0], 2)                                                         # la séance de départ est obligatoire
+        self.assertFalse(os.path.exists(self.sortie))                                     # aucun de ces refus n'a rien écrit
+
+    def test_etat_initial_est_refuse_en_reel(self):
+        code, out = self.lancer("etat-initial", *self.communs(etat=False), "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(code, 2)
+        self.assertIn("passage-reel", json.loads(out)["erreur"])
+        self.assertFalse(os.path.exists(self.sortie))
+
+    # ───────────── cycle de vie d'une position, en commandes ─────────────
+
+    def test_proposition_enregistree_en_reel(self):
+        self.passage()
+        r = self.enregistrer()
+        self.assertEqual((r["issue"], r["enregistree"], r["etat_modifie"]), ("ENREGISTREE", True, True))
+        n = T.lire_json(self.fichier("notification_proposition.json"))
+        self.assertEqual(n["id"], r["id"])
+        self.assertIn("ordre à placer avant l'ouverture du 07/12", n["push"])
+        self.assertIn("(CONFIRMER_ACHAT) sont les vôtres", n["message"])
+        self.assertNotIn("simulation", (n["push"] + n["message"]).lower())
+        self.assertIn("ENREGISTRÉE (ordre d'achat à passer par vous", T.lire(self.fichier("dossier.md")))
+        self.assertEqual(list(T.lire_json(self.etat, "ascii")["propositions"]), [r["id"]])
+
+    def test_evaluation_avant_confirmation_rappelle_ce_qui_est_a_confirmer(self):
+        pid = self.pret()
+        r = self.evaluer(J[0], tenus=("A",))
+        self.assertEqual((r["mode"], r["seances_traitees"], r["positions"], r["propositions"], r["a_envoyer"]),
+                         ("OFFICIEL", ["2026-12-07"], 0, 1, 1))
+        rapport = T.lire(self.fichier("rapport_poche.md"))
+        for fragment in ("**Poche offensive — RÉEL (palier 1)**", "- **1 achat(s) à confirmer**", "**À confirmer**", f"- ACHAT A ({pid})"):
+            self.assertIn(fragment, rapport)
+        ordres = T.lire_json(self.fichier("ordres.json"))
+        self.assertEqual([a["id"] for a in ordres["a_confirmer"]["achats"]], [pid])
+        self.assertEqual([(a["id"], a["jusqu_au"]) for a in ordres["achats"]], [(pid, "2026-12-08")])
+        self.assertEqual(ordres["positions"], [])
+        n = T.lire_json(self.fichier("notifications_poche.json"))
+        self.assertEqual(len(n), 1)
+        self.assertIn("achat à confirmer s'il a été exécuté", n[0]["push"])
+        self.assertIn(f"`decision --type CONFIRMER_ACHAT --id {pid}`", n[0]["message"])
+        kpi = T.lire_json(self.fichier("kpi.json"))
+        self.assertEqual((kpi["reel"]["palier"]["palier"], kpi["reel"]["palier"]["ok"]), (1, False))
+        self.assertFalse(kpi["reel"]["plafond"]["depasse"])
+
+    def test_cycle_complet_en_commandes(self):
+        pid = self.pret()
+        effets = self.acheter(pid)["effets"]
+        self.assertTrue(effets[0].startswith("achat de 23 titre(s) A à 85,05 € confirmé (frais 1,00 €) : position ouverte"), effets)
+        self.assertIn("stop natif confirmé à 83,22 €", effets)
+        d = T.lire_json(self.fichier("decision.json"))
+        self.assertEqual((d["decision"]["type"], d["decision"]["id"], d["decision"]["unites"], d["decision"]["prix"]),
+                         ("CONFIRMER_ACHAT", pid, "23", "85.046"))
+        r = self.evaluer(J[0], tenus=("A",))                                                # séance 07/12 : position tenue, rien à signaler
+        self.assertEqual((r["positions"], r["propositions"], r["a_envoyer"]), (1, 0, 0))
+        self.assertNotIn("**Alertes**", T.lire(self.fichier("rapport_poche.md")))
+        # 08/12 : objectif TP1 touché en séance → vente à confirmer, stop natif à relever
+        r = self.evaluer(J[1], tenus=("A",))
+        self.assertEqual((r["evenements_crees"], r["a_envoyer"]), (3, 2))
+        rapport = T.lire(self.fichier("rapport_poche.md"))
+        for fragment in ("- **1 sortie(s) signalée(s) à confirmer**", "- 1 stop(s) natif(s) sous le stop requis : à relever chez le courtier.",
+                         f"- VENTE A ({pid}) : TP1, 11 titre(s), prix attendu 88,70 €"):
+            self.assertIn(fragment, rapport)
+        types = sorted(n["push"].split(" : ", 1)[1].split(" ")[0] for n in T.lire_json(self.fichier("notifications_poche.json")))
+        self.assertEqual(types, ["stop", "vente"])
+        ordres = T.lire_json(self.fichier("ordres.json"))["positions"][0]
+        self.assertEqual((ordres["unites"], ordres["a_confirmer"][0]["raison"], ordres["a_confirmer"][0]["unites"]), (23, "TP1", 11))
+        e = self.decision("CONFIRMER_VENTE", "2026-12-08", id=pid, unites=11, prix=88.698, frais=1)["effets"]
+        self.assertEqual(e, ["vente de 11 titre(s) A à 88,70 € confirmée (frais 1,00 €)", "11 titre(s) soldent les sorties signalées"])
+        e = self.decision("CONFIRMER_STOP", "2026-12-08", id=pid, niveau=86)["effets"]
+        self.assertEqual(e, ["stop natif de A confirmé à 86,00 € (stop requis 86,00 €)"])
+        self.evaluer(J[2], tenus=("A",))                                                    # 09/12 : rien
+        self.assertEqual(T.lire_json(self.fichier("resultat_poche.json"))["mode"]["mode"], "OFFICIEL")
+        # 10/12 : stop relevé touché → vente de la moitié restante à confirmer
+        r = self.evaluer(J[3], tenus=("A",))
+        self.assertEqual(r["a_envoyer"], 1)
+        e = self.decision("CONFIRMER_VENTE", "2026-12-10", id=pid, unites=12, prix=85.99, frais=1)["effets"]
+        self.assertEqual(e[0], "vente de 12 titre(s) A à 85,99 € confirmée (frais 1,00 €)")
+        etat = T.lire_json(self.etat, "ascii")
+        self.assertEqual(etat["positions"], {})                                             # soldée : la position est close
+        pnl = 11 * 88.698 + 12 * 85.99 - 23 * 85.046 - 3                                    # oracle indépendant, à partir des saisies
+        self.assertAlmostEqual(etat["capital"]["cash"], 10000 + pnl, places=6)
+        self.assertEqual(len(etat["journal"]), 1)
+        self.assertAlmostEqual(etat["journal"][0]["pnl_eur"], pnl, places=2)
+        self.assertAlmostEqual(etat["journal"][0]["R_net"], pnl / (R_UNIT * 23), places=3)
+        self.assertEqual((etat["journal"][0]["raison"], etat["journal"][0]["tp1_pris"]), ("STOP", True))
+        code, out = self.lancer("verifier-etat", "--etat", self.etat, "--coeur", T.CHEMIN_COEUR)
+        self.assertEqual(code, 0, out)
+        r = self.evaluer(J[4], tenus=("A",))                                                # le lendemain : plus rien à confirmer ni à placer
+        rapport = T.lire(self.fichier("rapport_poche.md"))
+        for fragment in ("Rien à confirmer.", "Rien à placer.", "Aucune position.", "| Trades clos | 1 | 1 | 0 |"):
+            self.assertIn(fragment, rapport)
+        self.assertEqual(T.lire_json(self.fichier("kpi.json"))["global"]["n"], 1)
+
+    def test_une_seance_deja_evaluee_est_un_controle(self):
+        pid = self.pret()
+        self.acheter(pid)
+        self.evaluer(J[0], tenus=("A",))
+        avant = T.lire(self.etat, "ascii")
+        r = self.evaluer(J[0], tenus=("A",))
+        self.assertEqual((r["mode"], r["etat_modifie"], r["a_envoyer"]), ("CONTROLE", False, 0))
+        self.assertEqual(T.lire(self.etat, "ascii"), avant)
+
+    def test_une_confirmation_ne_se_rejoue_pas(self):
+        pid = self.pret()
+        self.acheter(pid)
+        avant = T.lire(self.etat, "ascii")
+        r = self.decision("CONFIRMER_ACHAT", "2026-12-07", attendu=1, id=pid, unites=23, prix=85.046, frais=1)     # la proposition est consommée
+        self.assertIn("non trouvée parmi les propositions en attente", r["refus"])
+        self.assertEqual(T.lire(self.etat, "ascii"), avant)
+
+    # ───────────── refus : code 1, motif lisible, état intact ─────────────
+
+    def test_refus_de_decision_laissent_l_etat_intact(self):
+        pid = self.pret()
+        avant = T.lire(self.etat, "ascii")
+        cas = [
+            (("CONFIRMER_ACHAT", "2026-12-07", {}), "non trouvée parmi les propositions en attente"),
+            (("CONFIRMER_ACHAT", "2026-12-07", {"id": pid}), "unites : nombre entier de titres, 1 au moins"),
+            (("CONFIRMER_ACHAT", "2026-12-07", {"id": pid, "unites": "23.5", "prix": "85", "frais": "1"}), "unites : nombre entier de titres"),
+            (("CONFIRMER_ACHAT", "2026-12-07", {"id": pid, "unites": "23", "prix": "abc", "frais": "1"}), "prix : prix d'exécution par titre"),
+            (("CONFIRMER_ACHAT", "2026-12-07", {"id": pid, "unites": "23", "prix": "85", "frais": "-1"}), "frais : frais réels en euros attendus"),
+            (("CONFIRMER_ACHAT", "20261207", {"id": pid, "unites": "23", "prix": "85", "frais": "1"}), "date : AAAA-MM-JJ attendu"),
+            (("CONFIRMER_ACHAT", "2026-12-07", {"id": "PO-inconnu", "unites": "23", "prix": "85", "frais": "1"}), "proposition PO-inconnu : non trouvée"),
+            (("CONFIRMER_VENTE", "2026-12-07", {"id": pid, "unites": "1", "prix": "85", "frais": "1"}), "non trouvée parmi les positions ouvertes"),
+            (("CONFIRMER_STOP", "2026-12-07", {"id": pid, "niveau": "80"}), "non trouvée parmi les positions ouvertes"),
+            (("SORTIE_NON_EXECUTEE", "2026-12-07", {"id": pid}), "non trouvée parmi les positions ouvertes"),
+            (("PASSER_PALIER", "2026-12-07", {"motif": "Trente trades clos, espérance positive, aucune violation : palier 2."}),
+             "mesure du palier non remplie"),
+            (("VERSEMENT", "2026-12-07", {"montant": "20000"}), "plafond déclaré"),
+        ]
+        for (type_, date, options), fragment in cas:
+            r = self.decision(type_, date, attendu=1, **options)
+            self.assertEqual(list(r), ["refus"], (type_, options))
+            self.assertIn(fragment, r["refus"], (type_, options))
+            self.assertEqual(T.lire(self.etat, "ascii"), avant, (type_, options))
+
+    def test_types_du_reel_refuses_en_papier(self):
+        self.ecrire("params.json", T.PRIVES)
+        self.h_params = C.empreinte(T.PRIVES)
+        code, out = self.lancer("etat-initial", *self.communs(etat=False), "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(code, 0, out)
+        avant = T.lire(self.etat, "ascii")
+        for type_, options in (("CONFIRMER_ACHAT", {"id": "PO-x", "unites": 1, "prix": 1, "frais": 0}), ("CONFIRMER_VENTE", {"id": "PO-x", "unites": 1, "prix": 1, "frais": 0}),
+                               ("CONFIRMER_STOP", {"id": "PO-x", "niveau": 1}), ("SORTIE_NON_EXECUTEE", {"id": "PO-x"}),
+                               ("PASSER_PALIER", {"motif": "x" * 30})):
+            r = self.decision(type_, "2026-12-07", attendu=1, **options)
+            self.assertIn(f"type {type_} : réservé au mode réel", r["refus"])
+        self.assertEqual(T.lire(self.etat, "ascii"), avant)
+
+    def test_type_inconnu_refuse_par_la_ligne_de_commande(self):
+        self.passage()
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _ = self.lancer("decision", *self.communs(), "--type", "ACHETER", "--date", "2026-12-07", "--sortie", self.sortie)
+        self.assertEqual(code, 2)
+
+    # ───────────── cohérence entre paramètres et état : code 4 ─────────────
+
+    def test_parametres_et_etat_incoherents_code_4(self):
+        self.passage()
+        avant = T.lire(self.etat, "ascii")
+        papier = os.path.join(self.d, "papier_params.json")
+        with open(papier, "w", encoding="utf-8") as f:
+            json.dump(T.PRIVES, f)
+        communs_papier = ["--params", papier, "--empreinte-params", C.empreinte(T.PRIVES), "--empreinte-coeur", self.h_coeur, "--coeur", T.CHEMIN_COEUR]
+        collecte = self.collecte_du(J[0], tenus=())
+        sortie = os.path.join(self.d, "autre")
+        for argv in (["evaluer", *communs_papier, "--etat", self.etat, "--collecte", collecte, "--sortie", sortie],
+                     ["decision", *communs_papier, "--etat", self.etat, "--type", "VERSEMENT", "--date", "2026-12-07", "--montant", "5", "--sortie", sortie],
+                     ["enregistrer-proposition", *communs_papier, "--etat", self.etat, "--collecte", self.collecte, "--dossier", self.dossier,
+                      "--contre-passe", self.contre_passe, "--sortie", sortie],
+                     ["scan", *communs_papier, "--etat", self.etat, "--collecte", collecte, "--sortie", sortie]):
+            code, out = self.lancer(*argv)
+            self.assertEqual(code, 4, argv[0])
+            self.assertIn("mode de l'état (reel) différent de celui des paramètres (papier)", json.loads(out)["details"][0], argv[0])
+        self.assertFalse(os.path.exists(sortie))
+        self.assertEqual(T.lire(self.etat, "ascii"), avant)
+
+    def test_etat_papier_avec_parametres_reels_code_4(self):
+        self.ecrire("params_papier.json", T.PRIVES)
+        code, out = self.lancer("etat-initial", "--params", os.path.join(self.d, "params_papier.json"), "--empreinte-params", C.empreinte(T.PRIVES),
+                                "--empreinte-coeur", self.h_coeur, "--coeur", T.CHEMIN_COEUR, "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(code, 0, out)
+        for argv in (["evaluer", "--collecte", self.collecte_du(J[0], tenus=())], ["scan", "--collecte", self.collecte]):
+            code, out = self.lancer(argv[0], *self.communs(), *argv[1:], "--sortie", os.path.join(self.d, "autre"))
+            self.assertEqual(code, 4, argv[0])
+            self.assertIn("mode de l'état (papier) différent de celui des paramètres (reel)", json.loads(out)["details"][0])
+
+    def test_un_palier_ne_change_que_par_la_decision(self):
+        """Des paramètres qui annoncent le palier 2 sur un état au palier 1 sont refusés : le palier suit PASSER_PALIER, pas l'inverse."""
+        self.passage()
+        self.definir_params(self.papier, self.rapport, reel__palier=2, risque__risque_trade_pct=0.0075)
+        avant = T.lire(self.etat, "ascii")
+        for argv in (["evaluer", "--collecte", self.collecte_du(J[0], tenus=())],
+                     ["decision", "--type", "VERSEMENT", "--date", "2026-12-07", "--montant", "5"]):
+            code, out = self.lancer(argv[0], *self.communs(), *argv[1:], "--sortie", os.path.join(self.d, "autre"))
+            self.assertEqual(code, 4, argv[0])
+            self.assertIn("reel.palier des paramètres (2) différent de celui de l'état (1)", json.loads(out)["details"][0])
+        self.assertEqual(T.lire(self.etat, "ascii"), avant)
+
+    def test_un_etat_alteré_est_refuse(self):
+        self.passage()
+        etat = T.lire_json(self.etat, "ascii")
+        etat["capital"]["cash"] = 99999.0                                                    # modification à la main : l'empreinte ne correspond plus
+        with open(self.etat, "w", encoding="ascii") as f:
+            json.dump(etat, f)
+        code, out = self.lancer("verifier-etat", "--etat", self.etat, "--coeur", T.CHEMIN_COEUR)
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(out)["ok"])
+        code, out = self.lancer("decision", *self.communs(), "--type", "VERSEMENT", "--date", "2026-12-07", "--montant", "5", "--sortie", os.path.join(self.d, "autre"))
+        self.assertNotEqual(code, 0)
+
+    # ───────────── processus isolé ─────────────
+
+    def test_sous_python_isole_chaine_du_reel(self):
+        def py(*argv):
+            return subprocess.run([sys.executable, "-I", T.CHEMIN_MODULE, *argv], cwd=self.d, capture_output=True, text=True, timeout=180)
+        communs = ["--params", self.params, "--empreinte-params", self.h_params, "--empreinte-coeur", self.h_coeur]
+        r = py("empreinte-document", "--fichier", self.f_papier)
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"empreinte": self.papier["empreinte"]}), r.stderr)
+        r = py("passage-reel", *communs, "--etat-papier", self.f_papier, "--retrotest", self.f_rapport, "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(json.loads(r.stdout)["ok"])
+        r = py("etat-initial", *communs, "--sortie", os.path.join(self.d, "iso"))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        r = py("enregistrer-proposition", *communs, "--etat", self.etat, "--collecte", self.collecte, "--dossier", self.dossier,
+               "--contre-passe", self.contre_passe, "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        pid = json.loads(r.stdout)["id"]
+        r = py("decision", *communs, "--etat", self.etat, "--type", "CONFIRMER_ACHAT", "--date", "2026-12-07", "--id", pid, "--unites", "23",
+               "--prix", "85.046", "--frais", "1", "--stop-natif", "83.22", "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = py("evaluer", *communs, "--etat", self.etat, "--collecte", self.collecte_du(J[0], tenus=("A",)), "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((json.loads(r.stdout)["positions"], json.loads(r.stdout)["origine_etat"]), (1, "COURANT"))
+        r = py("decision", *communs, "--etat", self.etat, "--type", "CONFIRMER_VENTE", "--date", "2026-12-07", "--id", pid, "--unites", "99",
+               "--prix", "1", "--frais", "0", "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        r = py("passage-reel", *communs, "--etat-papier", self.f_papier, "--retrotest", self.f_rapport, "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)                              # l'état réel suivi n'est pas remplacé
+        self.assertIn("DESTINATION_OCCUPEE", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "__pycache__")))
+        self.assertTrue(T.lire(self.etat, "ascii").isascii())
 
 
 if __name__ == "__main__":

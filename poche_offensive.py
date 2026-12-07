@@ -3885,6 +3885,12 @@ def passage_reel(p: dict, etat_papier, rapport_retrotest, seance, empreinte_poch
         porte = indicateurs_processus(etat_papier)["porte"]
         if not porte["ok"]:
             non("PORTE_PAPIER", "porte du papier non remplie : " + ", ".join(k for k in ("violations", "invalidation", "signaux") if not porte[k]["ok"]))
+        if etat_papier["positions"]:
+            avert.append("positions du papier non reprises (le réel démarre à plat, aucune exécution simulée n'est convertie) : "
+                         + ", ".join(sorted(x["cle"] for x in etat_papier["positions"].values())))
+        if etat_papier["propositions"]:
+            avert.append(f"{len(etat_papier['propositions'])} proposition(s) du papier en attente non reprise(s) : à enregistrer de nouveau si elles "
+                         "restent valables")
     # 2. rapport de rétro-test
     r = rapport_retrotest
     verdict = r.get("verdict", {}).get("verdict") if isinstance(r, dict) and isinstance(r.get("verdict"), dict) else None
@@ -4272,10 +4278,16 @@ def _commande_enregistrer(x, p) -> int:
 
 def _commande_passage_reel(x, p) -> int:
     res = passage_reel(p, _lire(x.etat_papier), _lire(x.retrotest), x.seance)
+    destination = os.path.join(x.sortie, "etat_poche.json")
+    if res["ok"] and os.path.exists(destination):
+        # Le passage est un acte unique : l'état réel neuf ne remplace jamais un état existant (positions suivies perdues, ou état papier,
+        # preuve du passage, détruit si le dossier de sortie est celui du papier).
+        res = {**res, "ok": False, "etat": None, "refus": [{"code": "DESTINATION_OCCUPEE", "detail":
+               "etat_poche.json existe déjà dans le dossier de sortie : le passage n'écrase aucun état (autre dossier, ou supprimer le fichier si c'est voulu)"}]}
     os.makedirs(x.sortie, exist_ok=True)
     _sortie_json(x.sortie, "passage_reel.json", {k: v for k, v in res.items() if k != "etat"})
     if res["ok"]:
-        coeur()._ecrire_journal(os.path.join(x.sortie, "etat_poche.json"), res["etat"])
+        coeur()._ecrire_journal(destination, res["etat"])
     print(json.dumps({"ok": res["ok"], "refus": res["refus"], "avertissements": res["avertissements"], "empreintes": res["empreintes"],
                       "empreinte_etat": res["etat"]["empreinte"] if res["ok"] else None}, ensure_ascii=False))
     return 0 if res["ok"] else 1
