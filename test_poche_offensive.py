@@ -18,6 +18,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import random
 import subprocess
@@ -185,7 +186,7 @@ def proposition_en_attente(cle, jambe="systematique", theme="autre", date_prevue
                            risque_eur=40.0):
     return {"id": f"PA-{cle}", "cle": cle, "jambe": jambe, "theme": theme, "date_decision": "2026-12-04",
             "date_entree_prevue": date_prevue, "expire_le": expire, "entree_ref": 50.0, "stop": 48.0,
-            "unites": 20, "limite_achat": 50.5, "risque_eur": risque_eur}
+            "unites": 20, "limite_achat": 50.5, "risque_eur": risque_eur, "niveau": "NORMAL"}
 
 
 def codes(res):
@@ -208,6 +209,98 @@ def lire_json(chemin, encoding="utf-8"):
 
 def barre(d, o, h, b, c):
     return {"d": d if isinstance(d, dt.date) else dt.date.fromisoformat(d), "o": o, "h": h, "b": b, "c": c}
+
+
+# ───────────────────────────── Phase 2 : séries prolongées et collectes datées ─────────────────────────────
+
+def prolonger(brut, lignes):
+    """Prolonge une série brute de barres explicites (ouverture, haut, bas, clôture), une par séance Euronext suivante."""
+    barres, d = list(brut["barres"]), dt.date.fromisoformat(brut["barres"][-1][0])
+    for o, h, b, c in lignes:
+        d = C.seance_suivante(d, "XPAR")
+        barres.append([d.isoformat(), o, h, b, c, 100000])
+    return {**brut, "barres": barres}
+
+
+def prolonger_marche(brut, n, derive, bruit, graine):
+    """Prolonge de n séances par une marche aléatoire (graine fixe) : barres cohérentes autour des clôtures."""
+    rng, px, lignes = random.Random(graine), brut["barres"][-1][4], []
+    for _ in range(n):
+        c = px * (1 + derive + (rng.random() - 0.5) * 2 * bruit)
+        o = px * (1 + (rng.random() - 0.5) * bruit)
+        h = max(o, c) * (1 + rng.random() * bruit * 0.5)
+        b = min(o, c) * (1 - rng.random() * bruit * 0.5)
+        lignes.append((round(o, 4), round(h, 4), round(b, 4), round(c, 4)))
+        px = lignes[-1][3]
+    return prolonger(brut, lignes)
+
+
+def prolonger_indice(brut, n, derive=0.0004):
+    return prolonger_marche(brut, n, derive, 0.0, 0)
+
+
+def jusqu_a(brut, d):
+    iso = d.isoformat() if isinstance(d, dt.date) else d
+    return {**brut, "barres": [b for b in brut["barres"] if b[0] <= iso]}
+
+
+def apres_fin(n):
+    """Les n séances Euronext qui suivent FIN."""
+    out, d = [], FIN
+    for _ in range(n):
+        d = C.seance_suivante(d, "XPAR")
+        out.append(d)
+    return out
+
+
+PROP_A = proposition()                      # entrée = clôture de A arrondie, stop = stop suggéré arrondi vers le bas
+E0, S0 = PROP_A["entree"], PROP_A["stop"]
+R0 = E0 - S0
+
+
+def lignes_R(*rel):
+    """Barres exprimées en multiples du risque de la proposition standard : prix = E0 + k × R0."""
+    return [tuple(round(E0 + k * R0, 4) for k in ligne) for ligne in rel]
+
+
+def scenario(lignes_a, n_indice=None):
+    """Séries complètes d'un scénario : A prolongée de barres explicites (en R), l'indice du même nombre de séances."""
+    n = len(lignes_a) if n_indice is None else n_indice
+    return {"A": prolonger(SER_A, lignes_R(*lignes_a)), "B": SER_B, "C": SER_C, "D": SER_D, "E": SER_E,
+            "IDX": prolonger_indice(IDX, n)}
+
+
+def collecte_a(d, series, tenus=(), une_source=(), obs_en_plus=(), faits=None):
+    """Collecte du soir de la séance d : séries tronquées à d, clôtures de `tenus` recoupées par deux sources
+    (une seule pour `une_source`), à la valeur de la série ce jour-là."""
+    ser = {k: jusqu_a(v, d) for k, v in series.items()}
+    obs = []
+    for k in tenus:
+        derniere = ser[k]["barres"][-1]
+        if derniere[0] == d.isoformat():
+            obs += observations_cloture(k, derniere[4], d, deux=k not in une_source)
+    return {"run": {"maintenant": f"{d.isoformat()}T17:00:00Z", "run_id": f"r-{d.isoformat()}"}, "series": ser,
+            "faits": FAITS if faits is None else faits, "observations": obs + list(obs_en_plus)}
+
+
+def etat_a_fin(*props):
+    """État à la clôture de FIN avec les propositions de A enregistrées par le code (validées)."""
+    etat = po.etat_vide(PARAMS, seance=FIN)
+    for pr in props:
+        res = po.enregistrer(PARAMS, etat, COLLECTE, pr)
+        assert res["enregistree"], res["validation"]["rejets"]
+        etat = res["etat"]
+    return etat
+
+
+def sans_bruit(etat):
+    """L'état sans ce qui dépend du nombre d'exécutions (compteur, journal des runs, empreinte)."""
+    e = copy.deepcopy(etat)
+    for k in ("run_seq", "journal_runs", "empreinte"):
+        e.pop(k)
+    for ev in e["evenements"]:
+        ev.pop("cree_le", None)
+    return e
 
 
 # ───────────────────────────── Cœur et hygiène du fichier ─────────────────────────────
@@ -252,7 +345,7 @@ class TestCoeur(unittest.TestCase):
                 noms |= {a.name.split(".")[0] for a in n.names}
             elif isinstance(n, ast.ImportFrom):
                 noms.add((n.module or "").split(".")[0])
-        autorises = {"__future__", "argparse", "copy", "datetime", "hashlib", "json", "math", "os", "sys", "types"}
+        autorises = {"__future__", "argparse", "bisect", "copy", "datetime", "hashlib", "json", "math", "os", "sys", "types"}
         self.assertLessEqual(noms, autorises, f"imports inattendus : {noms - autorises}")
 
     def test_syntaxe_python_3_10(self):
@@ -844,9 +937,15 @@ class TestComptabilite(unittest.TestCase):
         self.assertAlmostEqual(k["total_r"], sum(r["R_net"] for r in etat["journal"]), places=3)
 
     def test_kpi_en_r(self):
-        c = {"n": 5, "gagnants": 3, "perdants": 2, "somme_r": 3.5, "gains_r": 5.5, "pertes_r": 2.0}
+        # résultats 2, 2, 1,5, −1, −1 : somme 3,5 ; somme des carrés 12,25 ; variance (12,25 − 5 × 0,7²) / 4 = 2,45
+        c = {"n": 5, "gagnants": 3, "perdants": 2, "somme_r": 3.5, "somme_r2": 12.25, "gains_r": 5.5, "pertes_r": 2.0}
         k = po.kpi(c)
         self.assertEqual(k["taux_reussite"], 0.6)
+        self.assertAlmostEqual(k["ecart_type_r"], math.sqrt(2.45), places=4)
+        self.assertAlmostEqual(k["erreur_type_r"], 0.7, places=4)               # sqrt(2,45 / 5)
+        self.assertEqual(k["t"], 1.0)
+        self.assertFalse(k["significatif"])
+        self.assertEqual(k["trades_pour_erreur_0_1"], 245)
         self.assertAlmostEqual(k["gain_moyen_r"], 1.8333, places=4)
         self.assertEqual(k["perte_moyenne_r"], 1.0)
         self.assertAlmostEqual(k["payoff"], 1.8333, places=4)
@@ -1502,7 +1601,9 @@ class TestScan(unittest.TestCase):
 
 # ───────────────────────────── Commandes ─────────────────────────────
 
-class TestCommandes(unittest.TestCase):
+class _AideCommandes:
+    """Fabrique des fichiers d'entrée dans un dossier temporaire et lance les commandes en processus."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -1544,6 +1645,8 @@ class TestCommandes(unittest.TestCase):
         self.assertEqual(code, 0, out)
         return os.path.join(self.d, "sortie", "etat_poche.json")
 
+
+class TestCommandes(_AideCommandes, unittest.TestCase):
     def test_chaine_complete(self):
         etat = self.creer_etat()
         self.assertTrue(lire(etat, "ascii").isascii())
@@ -1564,7 +1667,7 @@ class TestCommandes(unittest.TestCase):
         self.assertEqual(json.loads(out)["id"], res["id"])
 
     def test_proposition_refusee_code_de_sortie_1(self):
-        etat = self.creer_etat()
+        self.creer_etat()
         with open(self.prop, "w", encoding="utf-8") as f:
             json.dump(proposition(these=""), f)
         code, out = self.lancer("valider-proposition", *self.communs(), "--collecte", self.collecte, "--proposition", self.prop,
@@ -1573,7 +1676,7 @@ class TestCommandes(unittest.TestCase):
         self.assertEqual(json.loads(out)["rejets"], ["THESE_MANQUANTE"])
 
     def test_empreinte_des_parametres_refusee(self):
-        etat = self.creer_etat()
+        self.creer_etat()
         code, out = self.lancer("scan", *self.communs(empreinte_params="0" * 64), "--collecte", self.collecte,
                                 "--sortie", os.path.join(self.d, "scan"))
         self.assertEqual(code, 2)
@@ -1581,7 +1684,7 @@ class TestCommandes(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.d, "scan", "scan.json")))
 
     def test_empreinte_du_coeur_refusee(self):
-        etat = self.creer_etat()
+        self.creer_etat()
         code, out = self.lancer("scan", *self.communs(empreinte_coeur="f" * 64), "--collecte", self.collecte,
                                 "--sortie", os.path.join(self.d, "scan"))
         self.assertEqual(code, 3)
@@ -1621,7 +1724,7 @@ class TestCommandes(unittest.TestCase):
             self.assertEqual(info["sha256_fichier"], hashlib.sha256(f.read()).hexdigest())
 
     def test_entrees_illisibles_code_5(self):
-        etat = self.creer_etat()
+        self.creer_etat()
         sortie = os.path.join(self.d, "scan")
         with open(self.collecte, "w", encoding="utf-8") as f:
             json.dump({"series": {}}, f)
@@ -1672,6 +1775,1504 @@ class TestCommandes(unittest.TestCase):
                "--etat", etat, "--collecte", self.collecte, "--sortie", sortie)
         self.assertEqual(r.returncode, 3)
         self.assertFalse(os.path.exists(os.path.join(self.d, "__pycache__")))
+
+
+# ═════════════════════════════ Phase 2 : exécution quotidienne ═════════════════════════════
+
+LIGNES_CYCLE = [(0.10, 0.60, -0.30, 0.40),      # j1 : ouverture dans la limite d'achat, la position est ouverte
+                (0.40, 2.60, 0.20, 2.40),       # j2 : objectif TP1 touché en séance, stop relevé à la clôture
+                (2.30, 2.50, 1.90, 2.40),       # j3 : rien
+                (2.00, 2.00, -0.50, -0.20)]     # j4 : retournement, stop (relevé) touché
+LIGNES_STOP = [(0.10, 0.60, -0.30, 0.40),       # j1 : entrée
+               (0.30, 0.80, -1.20, -0.90)]      # j2 : stop initial touché avant l'objectif
+JOURS = apres_fin(12)
+
+
+def derouler(etat, series, jours, tenus=("A",), params=None):
+    """Un run par séance. Renvoie (état final, résultats de chaque run)."""
+    out = []
+    for d in jours:
+        res = po.evaluer(params or PARAMS, etat, collecte_a(d, series, tenus=tenus))
+        etat = res["etat"]
+        out.append(res)
+    return etat, out
+
+
+def types(res):
+    return [e["type"] for e in res["evenements"]]
+
+
+def valeur_attendue(etat):
+    """Valeur de la poche reconstituée par les flux : capital + versements + trades clos + positions ouvertes."""
+    cap = etat["capital"]
+    clos = sum(x["pnl_eur"] for x in etat["journal"])
+    ouvert = sum(x["produit_brut"] - x["couts_sortie"] - x["couts_entree"] - x["unites_init"] * x["entree"]
+                 + x["unites"] * x["dernier_cours"] for x in etat["positions"].values())
+    return cap["initial"] + cap["verse_total"] + clos + ouvert
+
+
+def reseller(etat, **modifs):
+    """Copie modifiée puis rescellée (un état falsifié sans rescellement est refusé : voir TestEtat)."""
+    e = copy.deepcopy(etat)
+    for chemin, valeur in modifs.items():
+        cible = e
+        *tete, dernier = chemin.split("__")
+        for k in tete:
+            cible = cible[k]
+        cible[dernier] = valeur
+    return po.sceller(e)
+
+
+class TestDonneesPhase2(unittest.TestCase):
+    def test_indice_reference_obligatoire(self):
+        sans = po.charger_params({k: v for k, v in PRIVES.items() if k != "indice_reference"})
+        self.assertTrue(any("indice_reference" in e for e in po.valider_params(sans)))
+        self.assertTrue(any("indice_reference" in e for e in po.valider_params(po.charger_params({**PRIVES, "indice_reference": " "}))))
+        self.assertEqual(po.valider_params(PARAMS), [])
+
+    def test_barre_manquante_dans_la_fenetre_bloque(self):
+        brut = copy.deepcopy(SER_A)
+        del brut["barres"][250]
+        S = po.normaliser_serie(brut, "A", fenetre=252)
+        manquante = [a for a in S["anomalies"] if a["code"] == "BARRE_MANQUANTE"]
+        self.assertEqual(len(manquante), 1)
+        self.assertTrue(manquante[0]["bloquant"])
+        self.assertIn("1 séance(s) sans barre", manquante[0]["detail"])
+        v = po.verdict_setup("A", UNIVERS["A"], S, SERIES["IDX"], CTX, PARAMS)
+        self.assertEqual(v["verdict"], "NO_TRADE")
+        self.assertIn("BARRE_MANQUANTE", v["motifs"])
+
+    def test_barre_manquante_ancienne_signalee_sans_bloquer(self):
+        brut = copy.deepcopy(SER_A)
+        del brut["barres"][10]
+        S = po.normaliser_serie(brut, "A", fenetre=252)
+        manquante = [a for a in S["anomalies"] if a["code"] == "BARRE_MANQUANTE"]
+        self.assertEqual([a["bloquant"] for a in manquante], [False])
+        self.assertFalse(any(a["bloquant"] for a in S["anomalies"]))
+
+    def test_serie_complete_sans_trou(self):
+        for brut in (SER_A, SER_B, SER_E, IDX):
+            self.assertEqual([a for a in po.normaliser_serie(brut, "x", fenetre=252)["anomalies"]], [])
+
+    def test_trou_ancien_et_recent_bloque(self):
+        brut = copy.deepcopy(SER_A)
+        del brut["barres"][250]
+        del brut["barres"][10]
+        S = po.normaliser_serie(brut, "A", fenetre=252)
+        manquante = [a for a in S["anomalies"] if a["code"] == "BARRE_MANQUANTE"]
+        self.assertEqual((len(manquante), manquante[0]["bloquant"]), (1, True))
+        self.assertIn("2 séance(s)", manquante[0]["detail"])
+
+    def test_serie_hors_place_geree_non_controlee_par_calendrier(self):
+        """Une série d'une autre place n'est pas contrôlée séance par séance (refusée plus haut : MARCHE_DIFFERENT)."""
+        brut = {**SER_A, "marche": "XNYS"}
+        self.assertNotIn("BARRE_MANQUANTE", [a["code"] for a in po.normaliser_serie(brut, "A")["anomalies"]])
+
+
+class TestEtatPhase2(unittest.TestCase):
+    def test_etat_vide_phase_2(self):
+        e = etat_neuf()
+        self.assertEqual(e["version_schema"], "0.2.0")
+        self.assertEqual((e["evenements"], e["journal_runs"], e["historique"]), ([], [], []))
+        self.assertEqual(e["stats"], {"dd_max": 0.0, "dd_max_date": None})
+        self.assertEqual(e["suivi"], {"revue_12m_k": 0, "revues_12m": []})
+        self.assertEqual(e["compteurs"]["somme_r2"], 0.0)
+        self.assertEqual(e["compteurs"]["par_jambe"]["discretionnaire"]["somme_r2"], 0.0)
+        self.assertIsNone(e["derniere_seance"])
+        self.assertEqual(po.etat_vide(PARAMS, seance=FIN)["derniere_seance"], "2026-12-04")
+        self.assertEqual(po.etat_vide(PARAMS, seance=dt.date(2026, 12, 4))["derniere_seance"], "2026-12-04")
+        self.assertEqual(po.verifier_etat(po.etat_vide(PARAMS, seance=FIN)), {"ok": True, "erreurs": []})
+
+    def test_version_du_schema_majeure_et_mineure(self):
+        e = etat_neuf()
+        for ancienne in ("0.1.0", "1.2.0", "0.3.0", ""):
+            r = po.verifier_etat(reseller(e, version_schema=ancienne))
+            self.assertFalse(r["ok"], ancienne)
+            self.assertTrue(any("version_schema" in x for x in r["erreurs"]))
+        self.assertTrue(po.verifier_etat(reseller(e, version_schema="0.2.7"))["ok"])        # correctif : accepté
+
+    def test_champs_phase_2_exiges(self):
+        for chemin in ("compteurs__somme_r2", "stats", "suivi", "historique", "evenements", "journal_runs"):
+            e = copy.deepcopy(etat_neuf())
+            *tete, dernier = chemin.split("__")
+            cible = e
+            for k in tete:
+                cible = cible[k]
+            del cible[dernier]
+            self.assertFalse(po.verifier_etat(po.sceller(e))["ok"], chemin)
+        e = copy.deepcopy(etat_neuf())
+        del e["compteurs"]["par_jambe"]["discretionnaire"]["somme_r2"]
+        self.assertFalse(po.verifier_etat(po.sceller(e))["ok"])
+        self.assertFalse(po.verifier_etat(reseller(etat_neuf(), suivi={"revue_12m_k": 0}))["ok"])
+        self.assertFalse(po.verifier_etat(reseller(etat_neuf(), stats={"dd_max": 0.0}))["ok"])
+
+    def test_historique_forme_et_borne(self):
+        pt = {"d": "2026-12-04", "eq": 10000.0, "verse": 0.0, "idx": 100.0}
+        self.assertTrue(po.verifier_etat(reseller(etat_neuf(), historique=[pt]))["ok"])
+        self.assertFalse(po.verifier_etat(reseller(etat_neuf(), historique=[{"d": "2026-12-04", "eq": 1.0}]))["ok"])
+        self.assertTrue(po.verifier_etat(reseller(etat_neuf(), historique=[pt] * po.HISTORIQUE_MAX))["ok"])
+        self.assertFalse(po.verifier_etat(reseller(etat_neuf(), historique=[pt] * (po.HISTORIQUE_MAX + 1)))["ok"])
+
+    def test_proposition_en_attente_porte_le_niveau_du_disjoncteur(self):
+        etat = etat_a_fin(PROP_A)
+        pr = next(iter(etat["propositions"].values()))
+        self.assertEqual(pr["niveau"], "NORMAL")
+        sans = copy.deepcopy(etat)
+        del next(iter(sans["propositions"].values()))["niveau"]
+        self.assertFalse(po.verifier_etat(po.sceller(sans))["ok"])
+
+    def test_dd_max_suit_le_pire_drawdown(self):
+        etat = po.etat_vide(PARAMS)
+        po.maj_garde_fous(etat, PARAMS, "2026-12-04")
+        self.assertEqual(etat["stats"], {"dd_max": 0.0, "dd_max_date": None})
+        etat["capital"]["cash"] = 9500.0
+        po.maj_garde_fous(etat, PARAMS, "2026-12-07")
+        etat["capital"]["cash"] = 9800.0
+        po.maj_garde_fous(etat, PARAMS, "2026-12-08")
+        self.assertEqual(etat["stats"], {"dd_max": 0.05, "dd_max_date": "2026-12-07"})
+
+    def test_etat_vide_refuse_une_proposition_non_a_jour(self):
+        etat = po.etat_vide(PARAMS, seance=dt.date(2026, 12, 3))
+        self.assertIn("ETAT_NON_A_JOUR", codes(valider(proposition(), etat=etat)))
+        etat = po.etat_vide(PARAMS, seance=dt.date(2026, 12, 7))                 # état en avance sur la collecte
+        self.assertIn("ETAT_NON_A_JOUR", codes(valider(proposition(), etat=etat)))
+        self.assertEqual(codes(valider(proposition(), etat=po.etat_vide(PARAMS, seance=FIN))), [])
+        self.assertEqual(codes(valider(proposition(), etat=po.etat_vide(PARAMS))), [])           # jamais exécutée : toléré
+
+
+class TestKpiPhase2(unittest.TestCase):
+    def test_erreur_type_et_significativite(self):
+        c = po._compteurs_vides()
+        for r in (1.0, 1.0, 1.0, 1.0, -0.5, 1.0, 1.0, 1.0, 1.0, 1.0):
+            for cible in (c, c["par_jambe"]["systematique"]):
+                cible["n"] += 1
+                cible["somme_r"] += r
+                cible["somme_r2"] += r * r
+                cible["gagnants" if r > 0 else "perdants"] += 1
+                cible["gains_r" if r > 0 else "pertes_r"] += abs(r)
+        k = po.kpi(c)
+        moyenne = 8.5 / 10
+        sigma = math.sqrt((9 * 1.0 + 0.25 - 10 * moyenne ** 2) / 9)
+        self.assertAlmostEqual(k["esperance_r"], moyenne, places=4)
+        self.assertAlmostEqual(k["ecart_type_r"], sigma, places=4)
+        self.assertAlmostEqual(k["erreur_type_r"], sigma / math.sqrt(10), places=4)
+        self.assertTrue(k["significatif"])
+        self.assertEqual(po.kpi(c["par_jambe"]["systematique"])["n"], 10)
+        self.assertEqual(po.kpi(c["par_jambe"]["discretionnaire"])["n"], 0)
+
+    def test_pas_d_erreur_type_sous_deux_trades(self):
+        c = po._compteurs_vides()
+        c.update({"n": 1, "somme_r": 1.0, "somme_r2": 1.0, "gagnants": 1, "gains_r": 1.0})
+        k = po.kpi(c)
+        self.assertEqual((k["erreur_type_r"], k["t"], k["significatif"], k["trades_pour_erreur_0_1"]), (None, None, False, None))
+
+    def test_resultats_identiques_dispersion_nulle(self):
+        c = po._compteurs_vides()
+        c.update({"n": 4, "somme_r": 4.0, "somme_r2": 4.0, "gagnants": 4, "gains_r": 4.0})
+        k = po.kpi(c)
+        self.assertEqual((k["ecart_type_r"], k["erreur_type_r"], k["t"]), (0.0, 0.0, None))
+        self.assertFalse(k["significatif"])
+        self.assertIsNone(k["trades_pour_erreur_0_1"])
+
+    def test_somme_des_carres_tenue_par_la_cloture(self):
+        etat = etat_neuf()
+        etat["propositions"]["x"] = {**proposition_en_attente("A"), "id": "x", "entree_ref": 100.0, "stop": 95.0,
+                                     "unites": 10, "limite_achat": 101.0}
+        po.ouvrir_position(etat, "x", 100.0, "2026-12-07", PARAMS)
+        po.appliquer_barre(etat, "x", barre("2026-12-07", 100, 101, 94, 96), 2.0, PARAMS)
+        r = etat["journal"][0]["R_net"]
+        for cible in (etat["compteurs"], etat["compteurs"]["par_jambe"]["systematique"]):
+            self.assertAlmostEqual(cible["somme_r2"], r * r, places=5)
+        self.assertEqual(etat["compteurs"]["par_jambe"]["discretionnaire"]["somme_r2"], 0.0)
+
+
+class TestModeEtDonnees(unittest.TestCase):
+    def test_modes(self):
+        etat = {"derniere_seance": "2026-12-02"}
+        m = po.determiner_mode(etat, dt.date(2026, 12, 4))
+        self.assertEqual((m["mode"], m["seances_a_traiter"]), ("RATTRAPAGE", ["2026-12-03", "2026-12-04"]))
+        m = po.determiner_mode({"derniere_seance": "2026-12-03"}, dt.date(2026, 12, 4))
+        self.assertEqual((m["mode"], m["seances_a_traiter"]), ("OFFICIEL", ["2026-12-04"]))
+        m = po.determiner_mode({"derniere_seance": "2026-12-04"}, dt.date(2026, 12, 4))
+        self.assertEqual((m["mode"], m["seances_a_traiter"]), ("CONTROLE", []))
+        m = po.determiner_mode({"derniere_seance": "2026-12-07"}, dt.date(2026, 12, 4))
+        self.assertEqual(m["mode"], "CONTROLE")
+        self.assertIn("en avance", m["raison"])
+        m = po.determiner_mode({"derniere_seance": None}, dt.date(2026, 12, 4))
+        self.assertEqual((m["mode"], m["seances_a_traiter"]), ("OFFICIEL", ["2026-12-04"]))
+
+    def test_les_week_ends_et_les_jours_feries_ne_sont_pas_des_seances(self):
+        m = po.determiner_mode({"derniere_seance": "2026-12-04"}, dt.date(2026, 12, 14))
+        self.assertEqual(m["seances_a_traiter"], ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-14"])
+        m = po.determiner_mode({"derniere_seance": "2026-12-24"}, dt.date(2026, 12, 28))          # 25/12 férié ; 26-27 week-end
+        self.assertEqual(m["seances_a_traiter"], ["2026-12-28"])
+
+    def test_limite_de_rattrapage_a_la_seance_pres(self):
+        limite = po.LIMITE_RATTRAPAGE
+        dernier = seances(FIN, limite + 1)[0]                       # exactement `limite` séances à rejouer
+        m = po.determiner_mode({"derniere_seance": dernier.isoformat()}, FIN)
+        self.assertEqual((m["mode"], len(m["seances_a_traiter"])), ("RATTRAPAGE", limite))
+        dernier = seances(FIN, limite + 2)[0]
+        m = po.determiner_mode({"derniere_seance": dernier.isoformat()}, FIN)
+        self.assertEqual((m["mode"], m["seances_a_traiter"]), ("BLOQUE_RATTRAPAGE", []))
+
+    def test_cles_a_controler(self):
+        etat = avec_positions(etat_neuf(), position("B", entree=100, stop=95))
+        etat["propositions"]["PA-A"] = proposition_en_attente("A", date_prevue="2026-12-07", expire="2026-12-08")
+        etat["propositions"]["PA-C"] = proposition_en_attente("C", date_prevue="2026-12-09", expire="2026-12-10")
+        self.assertEqual(po.cles_a_controler(etat, [dt.date(2026, 12, 7)]), ["A", "B"])                  # C : plus tard
+        self.assertEqual(po.cles_a_controler(etat, [dt.date(2026, 12, 8), dt.date(2026, 12, 9)]), ["A", "B", "C"])
+
+    def test_restaurer_etat(self):
+        bon, autre = etat_neuf(), etat_a_fin(PROP_A)
+        casse = copy.deepcopy(bon)
+        casse["capital"]["cash"] += 1
+        self.assertEqual(po.restaurer_etat(bon, [autre])[1], "COURANT")
+        e, origine, erreurs = po.restaurer_etat(casse, [casse, autre])
+        self.assertEqual((e is autre, origine), (True, "SAUVEGARDE_2"))
+        self.assertTrue(any("empreinte" in x for x in erreurs))
+        self.assertEqual(po.restaurer_etat(casse, [casse])[:2], (None, "AUCUN"))
+        self.assertEqual(po.restaurer_etat(None, [])[:2], (None, "AUCUN"))
+        self.assertEqual(po.restaurer_etat(None, [bon])[1], "SAUVEGARDE_1")
+        self.assertEqual(po.restaurer_etat("n'importe quoi", None)[:2], (None, "AUCUN"))
+
+    def test_coherence_des_parametres_et_de_l_etat(self):
+        etat = etat_neuf()
+        self.assertEqual(po.controle_coherence(PARAMS, etat), [])
+        self.assertTrue(po.controle_coherence({**PARAMS, "capital_initial_eur": 20000}, etat))
+        self.assertTrue(po.controle_coherence({**PARAMS, "mode": "reel"}, etat))
+
+
+class TestControleDesDonnees(unittest.TestCase):
+    """Un blocage laisse l'état intact (hors alerte) : la séance n'est pas marquée traitée."""
+
+    def setUp(self):
+        self.series = scenario(LIGNES_CYCLE)
+        self.etat = etat_a_fin(PROP_A)
+
+    def bloquer(self, col, params=None):
+        res = po.evaluer(params or PARAMS, self.etat, col)
+        self.assertEqual(res["mode"]["mode"], "BLOQUE_DONNEES", res["blocages"])
+        avant, apres = sans_bruit(self.etat), sans_bruit(res["etat"])
+        self.assertEqual([e["type"] for e in apres.pop("evenements")], ["DONNEE_BLOQUANTE"])
+        avant.pop("evenements")
+        self.assertEqual(avant, apres)
+        self.assertEqual(res["etat"]["derniere_seance"], "2026-12-04")
+        self.assertEqual([e["type"] for e in res["a_envoyer"]], ["DONNEE_BLOQUANTE"])
+        self.assertEqual(res["seances_traitees"], [])
+        self.assertTrue(po.verifier_etat(res["etat"])["ok"])
+        return res
+
+    def motifs(self, res):
+        return {b["cle"]: b["motifs"] for b in res["blocages"]}
+
+    def test_serie_qui_s_arrete_la_veille(self):
+        col = collecte_a(JOURS[0], self.series)
+        col["series"]["A"] = jusqu_a(self.series["A"], FIN)
+        col["observations"] = observations_cloture("A", E0, JOURS[0])
+        self.assertEqual(self.motifs(self.bloquer(col)), {"A": ["BARRE_ABSENTE"]})
+
+    def test_une_seule_source_pour_la_cloture(self):
+        res = self.bloquer(collecte_a(JOURS[0], self.series, tenus=("A",), une_source=("A",)))
+        self.assertEqual(self.motifs(res), {"A": ["CLOTURE_NON_RECOUPEE"]})
+        self.assertIn("1 source(s) sur 2", res["blocages"][0]["detail"])
+
+    def test_aucune_observation(self):
+        self.assertEqual(self.motifs(self.bloquer(collecte_a(JOURS[0], self.series))), {"A": ["CLOTURE_NON_RECOUPEE"]})
+
+    def test_sources_en_desaccord(self):
+        col = collecte_a(JOURS[0], self.series)
+        col["observations"] = observations_cloture("A", 80.0, JOURS[0])[:1] + observations_cloture("A", 90.0, JOURS[0])[1:]
+        res = self.bloquer(col)
+        self.assertEqual(self.motifs(res), {"A": ["CLOTURE_NON_RECOUPEE"]})
+        self.assertIn("DIVERGENTE", res["blocages"][0]["detail"])
+
+    def test_serie_differente_de_la_cloture_recoupee(self):
+        col = collecte_a(JOURS[0], self.series)
+        col["observations"] = observations_cloture("A", round(col["series"]["A"]["barres"][-1][4] * 1.02, 2), JOURS[0])
+        res = self.bloquer(col)
+        self.assertEqual(self.motifs(res), {"A": ["DIVERGENCE_SERIE"]})
+
+    def test_ecart_dans_la_tolerance_accepte(self):
+        col = collecte_a(JOURS[0], self.series)
+        col["observations"] = observations_cloture("A", round(col["series"]["A"]["barres"][-1][4] * 1.001, 4), JOURS[0])
+        self.assertEqual(po.evaluer(PARAMS, self.etat, col)["mode"]["mode"], "OFFICIEL")
+
+    def test_saut_suspect_sur_la_derniere_barre(self):
+        series = scenario([(0.10, 26.0, -0.30, 25.6)])                       # +50 % : un split non ajusté ?
+        res = self.bloquer(collecte_a(JOURS[0], series, tenus=("A",)))
+        self.assertEqual(self.motifs(res), {"A": ["SAUT_SUSPECT"]})
+
+    def test_saut_valide_dans_les_parametres_est_accepte(self):
+        series = scenario([(0.10, 26.0, -0.30, 25.6)])
+        prives = {**PRIVES, "univers": {**UNIVERS, "A": {**UNIVERS["A"], "sauts_valides": [JOURS[0].isoformat()]}}}
+        p = po.charger_params(prives)
+        res = po.evaluer(p, self.etat, collecte_a(JOURS[0], series, tenus=("A",)))
+        self.assertEqual(res["mode"]["mode"], "OFFICIEL")
+
+    def test_trou_dans_la_serie(self):
+        col = collecte_a(JOURS[0], self.series, tenus=("A",))
+        del col["series"]["A"]["barres"][-30]
+        self.assertEqual(self.motifs(self.bloquer(col)), {"A": ["BARRE_MANQUANTE"]})
+
+    def test_serie_non_ajustee_et_autre_place(self):
+        col = collecte_a(JOURS[0], self.series, tenus=("A",))
+        col["series"]["A"]["ajuste_splits"] = False
+        self.assertEqual(self.motifs(self.bloquer(col)), {"A": ["SERIE_NON_AJUSTEE"]})
+        col = collecte_a(JOURS[0], self.series, tenus=("A",))
+        col["series"]["A"]["marche"] = "XNYS"
+        self.assertEqual(self.motifs(self.bloquer(col)), {"A": ["MARCHE_DIFFERENT"]})
+
+    def test_barre_absente_d_une_seance_rattrapee_sans_controle_de_calendrier(self):
+        """Défense en profondeur : une place sans calendrier connu n'a pas de contrôle BARRE_MANQUANTE ; il reste BARRE_ABSENTE."""
+        series = scenario(LIGNES_CYCLE)
+        col = collecte_a(JOURS[3], series, tenus=("A",))
+        col["series"]["A"]["marche"] = "XAMS"
+        col["series"]["A"]["barres"] = [b for b in col["series"]["A"]["barres"] if b[0] != JOURS[1].isoformat()]
+        res = self.bloquer(col)
+        self.assertEqual(self.motifs(res), {"A": ["MARCHE_DIFFERENT", "BARRE_ABSENTE"]})
+        self.assertIn(JOURS[1].isoformat(), res["blocages"][0]["detail"])
+
+    def test_serie_illisible(self):
+        col = collecte_a(JOURS[0], self.series, tenus=("A",))
+        col["series"]["A"] = {"marche": "XPAR", "ajuste_splits": True, "barres": [["2026-12-07", 1, 2]]}
+        self.assertEqual(self.motifs(self.bloquer(col)), {"A": ["SERIE_ILLISIBLE"]})        # inutile de recouper la clôture d'une série illisible
+
+    def test_ligne_retiree_des_parametres(self):
+        sans_a = po.charger_params({**PRIVES, "univers": {k: v for k, v in UNIVERS.items() if k != "A"}})
+        res = self.bloquer(collecte_a(JOURS[0], self.series, tenus=("A",)), params=sans_a)
+        self.assertEqual(self.motifs(res), {"A": ["HORS_UNIVERS"]})
+
+    def test_plusieurs_lignes_en_cause(self):
+        etat = avec_positions(self.etat, position("B", entree=100, stop=95, theme="industrie"))
+        etat["positions"]["PO-B"]["dernier_cours"] = 100.0
+        res = po.evaluer(PARAMS, po.sceller(etat), collecte_a(JOURS[0], self.series))
+        self.assertEqual(sorted(self.motifs(res)), ["A", "B"])
+
+    def test_seule_la_ligne_detenue_compte(self):
+        """Les séries périmées des valeurs ni détenues ni à exécuter ne bloquent pas la séance : le scan les écarte."""
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        res = po.evaluer(PARAMS, etat, collecte_a(JOURS[0], self.series))
+        self.assertEqual((res["mode"]["mode"], res["blocages"]), ("OFFICIEL", []))
+        self.assertEqual({k: v["motifs"] for k, v in res["scan"]["verdicts"].items() if k != "A"}, {k: ["SERIE_PERIMEE"] for k in "BCDE"})
+        self.assertEqual(res["scan"]["candidats"], ["A"])
+
+    def test_donnees_corrigees_la_seance_est_alors_traitee_comme_si_de_rien_n_etait(self):
+        bloque = self.bloquer(collecte_a(JOURS[0], self.series))
+        propre = po.evaluer(PARAMS, self.etat, collecte_a(JOURS[0], self.series, tenus=("A",)))
+        repris = po.evaluer(PARAMS, bloque["etat"], collecte_a(JOURS[0], self.series, tenus=("A",)))
+        self.assertEqual(repris["mode"]["mode"], "OFFICIEL")
+        a, b = sans_bruit(propre["etat"]), sans_bruit(repris["etat"])
+        self.assertEqual([e["type"] for e in b["evenements"]], ["DONNEE_BLOQUANTE", "ENTREE_EXECUTEE"])
+        b["evenements"] = [e for e in b["evenements"] if e["type"] != "DONNEE_BLOQUANTE"]
+        self.assertEqual(a, b)
+
+    def test_motif_different_dans_la_meme_seance_nouvelle_alerte(self):
+        """Corriger une ligne mais en casser une autre le même soir : la seconde alerte n'est pas avalée par la première."""
+        series = {**self.series, "B": prolonger_marche(SER_B, 1, 0.0, 0.004, 3)}
+        etat = avec_positions(self.etat, position("B", entree=100.0, stop=95.0, theme="industrie"))
+        premier = po.evaluer(PARAMS, etat, collecte_a(JOURS[0], series, tenus=("B",)))                  # A sans clôture recoupée
+        self.assertEqual(self.motifs(premier), {"A": ["CLOTURE_NON_RECOUPEE"]})
+        second = po.evaluer(PARAMS, premier["etat"], collecte_a(JOURS[0], series, tenus=("A",)))        # A corrigée, B sans clôture
+        self.assertEqual((second["mode"]["mode"], self.motifs(second)), ("BLOQUE_DONNEES", {"B": ["CLOTURE_NON_RECOUPEE"]}))
+        self.assertEqual(len(second["evenements_crees"]), 1)
+        self.assertEqual([e["type"] for e in second["a_envoyer"]], ["DONNEE_BLOQUANTE"])
+        self.assertIn("B : CLOTURE_NON_RECOUPEE", po.composer_notifications(second)[0]["message"])
+        self.assertEqual(len(second["etat"]["evenements"]), 2)
+        troisieme = po.evaluer(PARAMS, second["etat"], collecte_a(JOURS[0], series, tenus=("A",)))      # mêmes données qu'avant : rien de neuf
+        self.assertEqual((troisieme["evenements_crees"], troisieme["a_envoyer"]), ([], []))
+
+    def test_alerte_envoyee_une_fois(self):
+        col = collecte_a(JOURS[0], self.series)
+        premier = po.evaluer(PARAMS, self.etat, col)
+        second = po.evaluer(PARAMS, premier["etat"], col)
+        self.assertEqual(second["mode"]["mode"], "BLOQUE_DONNEES")
+        self.assertEqual((second["evenements_crees"], second["a_envoyer"]), ([], []))
+        self.assertEqual(second["etat"]["run_seq"], premier["etat"]["run_seq"] + 1)
+        self.assertEqual(len(second["etat"]["evenements"]), 1)
+
+    def test_rattrapage_trop_long(self):
+        etat = po.etat_vide(PARAMS, seance=dt.date(2026, 9, 1))
+        res = po.evaluer(PARAMS, etat, COLLECTE)
+        self.assertEqual(res["mode"]["mode"], "BLOQUE_RATTRAPAGE")
+        self.assertEqual(res["etat"]["derniere_seance"], "2026-09-01")
+        self.assertEqual([e["type"] for e in res["a_envoyer"]], ["RATTRAPAGE_TROP_LONG"])
+        self.assertEqual(res["seances_traitees"], [])
+        self.assertIsNone(res["scan"])
+        self.assertTrue(po.verifier_etat(res["etat"])["ok"])
+
+
+class TestExecutionQuotidienne(unittest.TestCase):
+    def test_premiere_execution_sans_seance_de_depart(self):
+        res = po.evaluer(PARAMS, po.etat_vide(PARAMS), COLLECTE)
+        self.assertEqual((res["mode"]["mode"], res["seances_traitees"]), ("OFFICIEL", ["2026-12-04"]))
+        e = res["etat"]
+        self.assertEqual((e["derniere_seance"], e["run_seq"]), ("2026-12-04", 1))
+        self.assertEqual([x["d"] for x in e["historique"]], ["2026-12-03", "2026-12-04"])       # départ, puis fin de semaine
+        self.assertEqual([x["eq"] for x in e["historique"]], [10000.0, 10000.0])
+        self.assertEqual(res["scan"]["a_recouper"], ["A", "E"] if res["scan"]["a_recouper"][0] == "A" else ["E", "A"])
+        self.assertEqual(e["journal_runs"], [{"run_id": None, "instant": "2026-12-04T17:00:00+00:00", "mode": "OFFICIEL",
+                                              "seance": "2026-12-04", "seances": ["2026-12-04"], "evenements_crees": [],
+                                              "version": po.VERSION}])
+        self.assertTrue(po.verifier_etat(e)["ok"])
+        self.assertTrue(res["etat_modifie"])
+
+    def test_demarrage_a_une_seance_rejoue_les_suivantes(self):
+        res = po.evaluer(PARAMS, po.etat_vide(PARAMS, seance=dt.date(2026, 12, 1)), COLLECTE)
+        self.assertEqual((res["mode"]["mode"], res["seances_traitees"]), ("RATTRAPAGE", ["2026-12-02", "2026-12-03", "2026-12-04"]))
+        self.assertEqual([x["d"] for x in res["etat"]["historique"]], ["2026-12-01", "2026-12-04"])
+
+    def test_controle_ne_modifie_rien(self):
+        premier = po.evaluer(PARAMS, po.etat_vide(PARAMS), COLLECTE)
+        second = po.evaluer(PARAMS, premier["etat"], COLLECTE, premier["sauvegardes"])
+        self.assertEqual(second["mode"]["mode"], "CONTROLE")
+        self.assertFalse(second["etat_modifie"])
+        self.assertEqual(second["etat"], premier["etat"])
+        self.assertEqual((second["evenements"], second["evenements_crees"], second["a_envoyer"], second["seances_traitees"]), ([], [], [], []))
+        self.assertEqual(second["sauvegardes"], premier["sauvegardes"][:1])
+        self.assertIsNotNone(second["scan"])
+        self.assertIn("Contrôle", po.rapport(PARAMS, second))
+
+    def test_n_modifie_pas_ses_arguments_et_reste_deterministe(self):
+        etat = etat_a_fin(PROP_A)
+        series = scenario(LIGNES_CYCLE)
+        col = collecte_a(JOURS[1], series, tenus=("A",))
+        sauv = [copy.deepcopy(etat)]
+        copies = copy.deepcopy((etat, col, sauv))
+        r1 = po.evaluer(PARAMS, etat, col, sauv)
+        self.assertEqual((etat, col, sauv), copies)
+        r2 = po.evaluer(PARAMS, etat, col, sauv)
+        self.assertEqual(json.dumps(r1, sort_keys=True), json.dumps(r2, sort_keys=True))
+        self.assertEqual(po.rapport(PARAMS, r1), po.rapport(PARAMS, r2))
+        self.assertEqual(po.composer_notifications(r1), po.composer_notifications(r2))
+
+    def test_cycle_complet_objectif_puis_stop(self):
+        series, etat = scenario(LIGNES_CYCLE), etat_a_fin(PROP_A)
+        prop = next(iter(etat["propositions"].values()))
+        resultats = []
+        for d in JOURS[:4]:
+            res = po.evaluer(PARAMS, etat, collecte_a(d, series, tenus=("A",)))
+            etat = res["etat"]
+            resultats.append(res)
+            self.assertEqual(res["mode"]["mode"], "OFFICIEL")
+            self.assertTrue(po.verifier_etat(etat)["ok"])
+            self.assertAlmostEqual(po.equity(etat), valeur_attendue(etat), delta=0.02)
+        j1, j2, j3, j4 = resultats
+        self.assertEqual(types(j1), ["ENTREE_EXECUTEE"])
+        self.assertEqual([e["type"] for e in j1["a_envoyer"]], ["ENTREE_EXECUTEE"])
+        pos = j1["etat"]["positions"][prop["id"]]
+        self.assertEqual((pos["unites"], pos["date_entree"], pos["sessions"], pos["stop"]), (prop["unites"], "2026-12-07", 1, prop["stop"]))
+        self.assertEqual(pos["entree"], series["A"]["barres"][-4][1])                     # exécution à l'ouverture
+        self.assertEqual(j1["etat"]["propositions"], {})
+        self.assertAlmostEqual(j1["etat"]["capital"]["cash"], 10000 - pos["unites"] * pos["entree"] * 1.0015, places=2)
+        self.assertEqual(types(j2), ["TP1_ATTEINT", "STOP_RELEVE"])
+        pos = j2["etat"]["positions"][prop["id"]]
+        self.assertTrue(pos["tp1_pris"])
+        self.assertEqual(pos["unites"], pos["unites_init"] - pos["tp1_unites"])
+        self.assertGreater(pos["stop"], pos["entree"])                                     # profit verrouillé
+        self.assertEqual(j2["a_envoyer"], [])                                              # ni TP1 ni stop relevé ne notifient
+        self.assertEqual(types(j3), [])
+        self.assertEqual(types(j4), ["STOP_TOUCHE", "POSITION_CLOTUREE"])
+        self.assertEqual(j4["etat"]["positions"], {})
+        rec = j4["etat"]["journal"][0]
+        self.assertEqual((rec["raison"], rec["tp1_pris"], rec["sessions"], rec["date_sortie"]), ("STOP", True, 4, "2026-12-10"))
+        self.assertGreater(rec["R_net"], 1.0)
+        self.assertEqual(j4["trades_clos"], [rec])
+        self.assertEqual(j3["trades_clos"], [])
+        self.assertEqual([e["type"] for e in j4["a_envoyer"]], ["POSITION_CLOTUREE"])
+        c = j4["etat"]["compteurs"]
+        self.assertEqual((c["n"], c["gagnants"], c["perdants"]), (1, 1, 0))
+        self.assertAlmostEqual(c["somme_r2"], rec["R_net"] ** 2, places=5)
+        self.assertEqual(j4["etat"]["capital"]["cash"], po.equity(j4["etat"]))
+        self.assertEqual(j4["indicateurs"]["global"]["n"], 1)
+        self.assertEqual(j4["etat"]["run_seq"], 5)                                         # création + 4 runs
+
+    def test_stop_initial_touche_avant_l_objectif(self):
+        series, etat = scenario(LIGNES_STOP), etat_a_fin(PROP_A)
+        etat, res = derouler(etat, series, JOURS[:2])
+        self.assertEqual(types(res[1]), ["STOP_TOUCHE", "POSITION_CLOTUREE"])
+        rec = etat["journal"][0]
+        self.assertEqual((rec["raison"], rec["tp1_pris"]), ("STOP", False))
+        self.assertTrue(-1.3 < rec["R_net"] < -1.0, rec["R_net"])                          # −1 R et les coûts
+        self.assertEqual(rec["sortie_moy"], PROP_A["stop"])
+        self.assertEqual(etat["compteurs"]["perdants"], 1)
+
+    def test_rattrapage_equivaut_aux_runs_quotidiens(self):
+        for lignes, n in ((LIGNES_CYCLE, 4), (LIGNES_STOP, 2), (LIGNES_CYCLE, 3), (LIGNES_CYCLE, 1)):
+            series, etat = scenario(lignes), etat_a_fin(PROP_A)
+            quotidien, _ = derouler(etat, series, JOURS[:n])
+            res = po.evaluer(PARAMS, etat, collecte_a(JOURS[n - 1], series, tenus=("A",)))
+            self.assertEqual(res["mode"]["mode"], "RATTRAPAGE" if n > 1 else "OFFICIEL")
+            self.assertEqual(res["seances_traitees"], [d.isoformat() for d in JOURS[:n]])
+            self.assertEqual(sans_bruit(res["etat"]), sans_bruit(quotidien), (n, lignes))
+            self.assertEqual(quotidien["run_seq"], etat["run_seq"] + n)
+            self.assertEqual(res["etat"]["run_seq"], etat["run_seq"] + 1)
+
+    def test_rattrapage_notifie_les_evenements_des_seances_anciennes_en_les_datant(self):
+        """Un stop touché pendant une panne de plus de cinq jours reste notifié au rattrapage (le cœur, lui, jette ces nouvelles)."""
+        lignes = LIGNES_STOP + [(-1.3, -1.2, -1.5, -1.4)] * 10                        # entrée j1, stop j2, puis plus rien à détenir
+        series, etat = scenario(lignes), etat_a_fin(PROP_A)
+        res = po.evaluer(PARAMS, etat, collecte_a(JOURS[11], series, tenus=("A",)))
+        self.assertEqual((res["mode"]["mode"], len(res["seances_traitees"])), ("RATTRAPAGE", 12))
+        self.assertGreater((JOURS[11] - JOURS[1]).days, C.FENETRE_ENVOI_JOURS)
+        self.assertEqual([e["type"] for e in res["a_envoyer"]], ["ENTREE_EXECUTEE", "POSITION_CLOTUREE"])
+        self.assertEqual([e["seance"] for e in res["a_envoyer"]], [JOURS[0].isoformat(), JOURS[1].isoformat()])
+        self.assertTrue(all(e["envoye"] for e in res["etat"]["evenements"] if e["notifier"]))
+        push = [n["push"] for n in po.composer_notifications(res)]
+        self.assertTrue(push[0].startswith(f"[{res['a_envoyer'][0]['id']}] (07/12/2026) PO A"), push[0])
+        self.assertTrue(push[1].startswith(f"[{res['a_envoyer'][1]['id']}] (08/12/2026) PO A"), push[1])
+        quotidien, _ = derouler(etat, series, JOURS[:12])
+        self.assertEqual(sans_bruit(res["etat"]), sans_bruit(quotidien))                  # mêmes évènements, mêmes drapeaux d'envoi
+        encore = po.evaluer(PARAMS, res["etat"], collecte_a(JOURS[11], series, tenus=("A",)))
+        self.assertEqual((encore["mode"]["mode"], encore["a_envoyer"]), ("CONTROLE", []))
+        # la séance cible garde un push sans date
+        un_jour = po.evaluer(PARAMS, etat, collecte_a(JOURS[0], series, tenus=("A",)))
+        self.assertFalse(po.composer_notifications(un_jour)[0]["push"].split("] ", 1)[1].startswith("("))
+
+    def test_rattrapage_sur_une_semaine_avec_points_hebdomadaires(self):
+        series = scenario(LIGNES_CYCLE, n_indice=12)
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        quotidien, _ = derouler(etat, series, JOURS[:10], tenus=())
+        res = po.evaluer(PARAMS, etat, collecte_a(JOURS[9], series))
+        self.assertEqual(sans_bruit(res["etat"]), sans_bruit(quotidien))
+        self.assertEqual([x["d"] for x in res["etat"]["historique"]], ["2026-12-04", "2026-12-11", "2026-12-18"])
+
+    def test_entree_non_executee_puis_annulee_au_dessus_de_la_limite(self):
+        series = scenario([(0.50, 0.90, 0.40, 0.70), (0.60, 0.90, 0.50, 0.70)])           # ouvertures à +0,5 R et +0,6 R : limite +0,25 R
+        etat = etat_a_fin(PROP_A)
+        res1 = po.evaluer(PARAMS, etat, collecte_a(JOURS[0], series, tenus=("A",)))
+        self.assertEqual(types(res1), ["ENTREE_NON_EXECUTEE"])
+        self.assertEqual(res1["evenements"][0]["detail"], "ANNULEE_ECART")
+        self.assertEqual(len(res1["etat"]["propositions"]), 1)                              # encore valable demain
+        self.assertEqual((res1["etat"]["positions"], res1["a_envoyer"]), ({}, []))
+        res2 = po.evaluer(PARAMS, res1["etat"], collecte_a(JOURS[1], series, tenus=("A",)))
+        self.assertEqual(types(res2), ["ENTREE_ANNULEE"])
+        self.assertEqual(res2["etat"]["propositions"], {})
+        self.assertEqual([e["type"] for e in res2["a_envoyer"]], ["ENTREE_ANNULEE"])
+        self.assertEqual(res2["etat"]["capital"]["cash"], 10000.0)
+        self.assertEqual(res2["etat"]["positions"], {})
+        self.assertIn("ouverture au-dessus de la limite d'achat", po.rapport(PARAMS, res2))
+
+    def test_entree_executee_le_lendemain_si_l_ouverture_revient_dans_la_limite(self):
+        series = scenario([(0.50, 0.90, 0.40, 0.70), (0.20, 0.90, 0.10, 0.70)])
+        etat, res = derouler(etat_a_fin(PROP_A), series, JOURS[:2])
+        self.assertEqual((types(res[0]), types(res[1])), (["ENTREE_NON_EXECUTEE"], ["ENTREE_EXECUTEE"]))
+        self.assertEqual(len(etat["positions"]), 1)
+
+    def test_entree_annulee_sous_le_stop(self):
+        series = scenario([(-1.20, -1.00, -1.40, -1.10), (-1.50, -1.30, -1.60, -1.40)])
+        etat, res = derouler(etat_a_fin(PROP_A), series, JOURS[:2])
+        self.assertEqual((types(res[0]), res[0]["evenements"][0]["detail"]), (["ENTREE_NON_EXECUTEE"], "ANNULEE_SOUS_STOP"))
+        self.assertEqual((types(res[1]), res[1]["evenements"][0]["detail"]), (["ENTREE_ANNULEE"], "ANNULEE_SOUS_STOP"))
+        self.assertEqual((etat["positions"], etat["propositions"], etat["capital"]["cash"]), ({}, {}, 10000.0))
+
+    def test_entree_annulee_faute_de_cash(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        etat["propositions"]["PA-A"] = {**proposition_en_attente("A", date_prevue="2026-12-07", expire="2026-12-07"),
+                                        "unites": 500, "limite_achat": 200.0, "stop": 50.0, "entree_ref": E0}
+        etat = po.sceller(etat)
+        res = po.evaluer(PARAMS, etat, collecte_a(JOURS[0], scenario(LIGNES_CYCLE), tenus=("A",)))
+        self.assertEqual((types(res), res["evenements"][0]["detail"]), (["ENTREE_ANNULEE"], "ANNULEE_FINANCEMENT"))
+        self.assertEqual(res["etat"]["capital"]["cash"], 10000.0)
+
+    def test_proposition_arrivee_a_expiration_sans_tentative(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        etat["propositions"]["PA-A"] = proposition_en_attente("A", date_prevue="2026-12-09", expire="2026-12-08")
+        res = po.evaluer(PARAMS, po.sceller(etat), collecte_a(JOURS[1], scenario(LIGNES_CYCLE)))
+        self.assertEqual(types(res), ["PROPOSITION_EXPIREE"])
+        self.assertEqual(res["etat"]["propositions"], {})
+        self.assertEqual(res["a_envoyer"], [])
+
+    def test_sortie_planifiee_executee_a_l_ouverture(self):
+        series, etat = scenario(LIGNES_CYCLE), etat_a_fin(PROP_A)
+        etat, _ = derouler(etat, series, JOURS[:1])
+        pid = next(iter(etat["positions"]))
+        r = po.decider(PARAMS, etat, {"type": "SORTIE_PLANIFIEE", "date": JOURS[0].isoformat(), "id": pid,
+                                      "raison": "THESE_INVALIDEE", "motif": "résultats annoncés en baisse"})
+        etat = r["etat"]
+        self.assertEqual(etat["positions"][pid]["ordre_sortie"]["raison"], "THESE_INVALIDEE")
+        res = po.evaluer(PARAMS, etat, collecte_a(JOURS[1], series, tenus=("A",)))
+        self.assertEqual(types(res), ["SORTIE_EXECUTEE", "POSITION_CLOTUREE"])
+        rec = res["etat"]["journal"][0]
+        self.assertEqual((rec["raison"], rec["sortie_moy"]), ("THESE_INVALIDEE", series["A"]["barres"][-3][1]))   # ouverture de j2
+
+    def test_historique_hebdomadaire_et_borne(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        pt = {"d": "2020-01-03", "eq": 10000.0, "verse": 0.0, "idx": 100.0}
+        etat["historique"] = [dict(pt, d=(dt.date(2020, 1, 3) + dt.timedelta(weeks=i)).isoformat()) for i in range(po.HISTORIQUE_MAX)]
+        series = scenario(LIGNES_CYCLE, n_indice=5)
+        res = po.evaluer(PARAMS, po.sceller(etat), collecte_a(JOURS[4], series))                # j5 = vendredi 11/12
+        h = res["etat"]["historique"]
+        self.assertEqual(len(h), po.HISTORIQUE_MAX)
+        self.assertEqual(h[-1]["d"], "2026-12-11")
+        self.assertEqual(h[0]["d"], "2020-01-10")                                               # le plus ancien est sorti
+
+    def test_pas_de_point_sans_indice_exploitable(self):
+        series = scenario(LIGNES_CYCLE, n_indice=0)                       # l'indice s'arrête à FIN
+        res = po.evaluer(PARAMS, po.etat_vide(PARAMS, seance=FIN), collecte_a(JOURS[4], series))
+        self.assertEqual(res["mode"]["mode"], "RATTRAPAGE")
+        self.assertEqual([x["d"] for x in res["etat"]["historique"]], ["2026-12-04"])         # le point de départ seul : pas de point sans indice
+        self.assertFalse(res["indicateurs"]["performance"]["disponible"])
+        self.assertEqual(res["indicateurs"]["performance"]["points"], 1)
+
+    def test_evenements_anciens_purges_et_non_reenvoyes(self):
+        base = {"regle": "PO", "type": "STOP_TOUCHE", "cle": "A", "detail": "x", "notifier": True, "envoye": False,
+                "donnees": {}, "cree_le": "2026-10-01T17:00:00+00:00"}
+        etat = po.etat_vide(PARAMS, seance=dt.date(2026, 12, 3))
+        etat["evenements"] = [dict(base, id="E-vieux", seance="2026-10-01"), dict(base, id="E-ancien", seance="2026-11-25"),
+                              dict(base, id="E-recent", seance="2026-12-02")]
+        res = po.evaluer(PARAMS, po.sceller(etat), COLLECTE)
+        self.assertEqual([e["id"] for e in res["etat"]["evenements"]], ["E-ancien", "E-recent"])      # > 30 jours : purgé
+        self.assertEqual([e["id"] for e in res["a_envoyer"]], ["E-recent"])                           # > 5 jours : jamais envoyé
+        self.assertTrue(res["etat"]["evenements"][1]["envoye"])
+
+    def test_journal_des_runs_borne(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        series = scenario(LIGNES_CYCLE, n_indice=10)
+        etat, _ = derouler(etat, series, JOURS[:8], tenus=())
+        self.assertEqual(len(etat["journal_runs"]), C.JOURNAL_RUNS_MAX)
+        self.assertEqual(etat["journal_runs"][-1]["seance"], JOURS[7].isoformat())
+        self.assertEqual(etat["run_seq"], 8)
+
+    def test_le_scan_voit_l_etat_apres_la_seance(self):
+        res = po.evaluer(PARAMS, po.etat_vide(PARAMS, seance=dt.date(2026, 12, 3)), COLLECTE)
+        self.assertEqual(sorted(res["scan"]["a_recouper"]), ["A", "E"])
+        self.assertEqual(res["scan"]["verdicts"]["A"]["verdict"], "LONG_OK")
+        self.assertIn("apercu_taille", res["scan"]["verdicts"]["A"])
+
+    def test_mode_reel_et_etat_incoherent_refuses(self):
+        reel = po.charger_params({**PRIVES, "mode": "reel"})
+        with self.assertRaises(po.ErreurParams):
+            po.evaluer(reel, po.etat_vide(reel), COLLECTE)
+        with self.assertRaises(po.ErreurParams):
+            po.enregistrer(reel, po.etat_vide(reel, seance=FIN), COLLECTE, proposition())
+        with self.assertRaises(po.ErreurParams):
+            po.decider(reel, po.etat_vide(reel), {"type": "VERSEMENT", "date": "2026-12-04", "montant": 1})
+        with self.assertRaises(po.ErreurEtat) as cm:
+            po.evaluer({**PARAMS, "capital_initial_eur": 20000}, etat_neuf(), COLLECTE)
+        self.assertIn("capital_initial_eur", cm.exception.erreurs[0])
+        with self.assertRaises(po.ErreurParams):                 # le mode réel est refusé avant même de lire l'état
+            po.evaluer(reel, etat_neuf(), COLLECTE)
+
+    def test_etat_illisible_restaure_depuis_la_sauvegarde(self):
+        series, etat0 = scenario(LIGNES_CYCLE), etat_a_fin(PROP_A)
+        j1 = po.evaluer(PARAMS, etat0, collecte_a(JOURS[0], series, tenus=("A",)))
+        casse = copy.deepcopy(j1["etat"])
+        casse["capital"]["cash"] += 1000                                                         # modifié sans rescellement
+        col = collecte_a(JOURS[1], series, tenus=("A",))
+        res = po.evaluer(PARAMS, casse, col, j1["sauvegardes"])
+        self.assertEqual(res["origine_etat"], "SAUVEGARDE_1")
+        self.assertTrue(res["etat_modifie"])
+        self.assertEqual(res["mode"]["mode"], "RATTRAPAGE")                                      # la sauvegarde retardait d'une séance
+        propre = po.evaluer(PARAMS, j1["etat"], col)
+        self.assertEqual(sans_bruit(res["etat"]), sans_bruit(propre["etat"]))
+        self.assertIn("restauré depuis la sauvegarde", po.rapport(PARAMS, res))
+        with self.assertRaises(po.ErreurEtat) as cm:
+            po.evaluer(PARAMS, casse, col, [casse])
+        self.assertTrue(any("empreinte" in x for x in cm.exception.erreurs))
+        with self.assertRaises(po.ErreurEtat):
+            po.evaluer(PARAMS, None, col)
+
+    def test_controle_avec_etat_restaure_reecrit_l_etat(self):
+        bon = po.evaluer(PARAMS, po.etat_vide(PARAMS), COLLECTE)["etat"]
+        casse = copy.deepcopy(bon)
+        casse["capital"]["cash"] = 1.0
+        res = po.evaluer(PARAMS, casse, COLLECTE, [bon])
+        self.assertEqual((res["mode"]["mode"], res["origine_etat"], res["etat_modifie"]), ("CONTROLE", "SAUVEGARDE_1", True))
+        self.assertEqual(res["etat"], bon)
+
+
+class TestFreinsEnExecution(unittest.TestCase):
+    def crash(self, *cloture_en_pct_de_e0, unites_pct=0.8):
+        """Grosse position détenue (80 % de la poche) puis chute : clôtures successives en part de E0."""
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        pos = position("A", entree=E0, stop=round(0.5 * E0, 2), unites=int(unites_pct * 10000 / E0), theme="industrie",
+                       date_entree=FIN.isoformat(), sessions=1)
+        etat = avec_positions(etat, pos)
+        lignes, prec = [], E0
+        for c in cloture_en_pct_de_e0:
+            c = round(c * E0, 4)
+            o = round(prec, 4)
+            lignes.append((o, round(max(o, c) * 1.001, 4), round(min(o, c) * 0.999, 4), c))
+            prec = c
+        series = {"A": prolonger(SER_A, lignes), "B": SER_B, "C": SER_C, "D": SER_D, "E": SER_E, "IDX": prolonger_indice(IDX, len(lignes))}
+        return etat, series
+
+    def test_risque_divise_puis_gel_et_propositions_annulees(self):
+        etat, series = self.crash(0.885, 0.80, 0.79)
+        etat["propositions"]["PA-E"] = {**proposition_en_attente("E", date_prevue="2026-12-08", expire="2026-12-09"), "niveau": "NORMAL"}
+        etat["propositions"]["PA-B"] = {**proposition_en_attente("B", date_prevue="2026-12-09", expire="2026-12-10"), "niveau": "RISQUE_DIVISE"}
+        etat = po.sceller(etat)
+        j1 = po.evaluer(PARAMS, etat, collecte_a(JOURS[0], series, tenus=("A",)))
+        self.assertEqual(j1["etat"]["disjoncteur"], {"niveau": "RISQUE_DIVISE", "depuis": "2026-12-07"})
+        self.assertEqual(types(j1), ["DISJONCTEUR_RISQUE_DIVISE", "ENTREE_ANNULEE"])
+        self.assertEqual(j1["evenements"][1]["detail"], "ANNULEE_FREIN_RISQUE_DIVISE")
+        self.assertEqual(j1["evenements"][1]["cle"], "E")
+        self.assertEqual(list(j1["etat"]["propositions"]), ["PA-B"])                             # dimensionnée en régime divisé : conservée
+        self.assertEqual([e["type"] for e in j1["a_envoyer"]], ["DISJONCTEUR_RISQUE_DIVISE", "ENTREE_ANNULEE"])
+        self.assertIn("Risque divisé par 2", po.rapport(PARAMS, j1))
+        j2 = po.evaluer(PARAMS, j1["etat"], collecte_a(JOURS[1], series, tenus=("A",)))
+        self.assertEqual(j2["etat"]["disjoncteur"]["niveau"], "GEL")
+        self.assertEqual(types(j2), ["DISJONCTEUR_GEL", "ENTREE_ANNULEE"])
+        self.assertEqual(j2["evenements"][1]["detail"], "ANNULEE_FREIN_GEL_POCHE")
+        self.assertEqual(j2["etat"]["propositions"], {})
+        self.assertIn("**GEL**", po.rapport(PARAMS, j2))
+        j3 = po.evaluer(PARAMS, j2["etat"], collecte_a(JOURS[2], series, tenus=("A",)))
+        self.assertEqual((j3["etat"]["disjoncteur"]["niveau"], types(j3)), ("GEL", []))          # le gel est collant
+        self.assertGreater(j3["etat"]["stats"]["dd_max"], 0.15)
+        self.assertEqual(j3["indicateurs"]["freins"]["disjoncteur"]["niveau"], "GEL")
+
+    def test_levee_du_gel_par_decision_humaine(self):
+        etat, series = self.crash(0.80)
+        j1 = po.evaluer(PARAMS, etat, collecte_a(JOURS[0], series, tenus=("A",)))
+        self.assertEqual(j1["etat"]["disjoncteur"]["niveau"], "GEL")
+        with self.assertRaises(ValueError):
+            po.decider(PARAMS, j1["etat"], {"type": "LEVER_GEL", "date": JOURS[0].isoformat()})            # motif obligatoire
+        r = po.decider(PARAMS, j1["etat"], {"type": "LEVER_GEL", "date": JOURS[0].isoformat(), "motif": "revue faite"})
+        self.assertEqual(r["etat"]["disjoncteur"]["niveau"], "NORMAL")
+        self.assertEqual(r["etat"]["revues"][-1]["type"], "LEVEE_GEL")
+
+    def test_jambe_discretionnaire_suspendue_et_proposition_annulee(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        etat["compteurs"]["par_jambe"]["discretionnaire"]["somme_r"] = -5.2
+        etat["propositions"]["PA-E"] = proposition_en_attente("E", jambe="discretionnaire", date_prevue="2026-12-08", expire="2026-12-09")
+        etat["propositions"]["PA-B"] = proposition_en_attente("B", jambe="systematique", date_prevue="2026-12-09", expire="2026-12-10")
+        res = po.evaluer(PARAMS, po.sceller(etat), collecte_a(JOURS[0], scenario(LIGNES_CYCLE)))
+        self.assertEqual(types(res), ["JAMBE_SUSPENDUE", "ENTREE_ANNULEE"])
+        self.assertEqual((res["evenements"][1]["cle"], res["evenements"][1]["detail"]), ("E", "ANNULEE_FREIN_JAMBE_SUSPENDUE"))
+        self.assertEqual(list(res["etat"]["propositions"]), ["PA-B"])                           # la jambe systématique continue
+        self.assertEqual(res["etat"]["suspensions"]["discretionnaire"]["active"], True)
+        again = po.evaluer(PARAMS, res["etat"], collecte_a(JOURS[1], scenario(LIGNES_CYCLE), tenus=()))
+        self.assertEqual(again["mode"]["mode"], "OFFICIEL")                                     # la séance suivante est bien traitée
+        self.assertNotIn("JAMBE_SUSPENDUE", types(again))                                       # mais l'alerte n'est donnée qu'une fois
+        self.assertTrue(again["etat"]["suspensions"]["discretionnaire"]["active"])
+
+    def test_arret_sur_violations_annule_les_entrees_mais_garde_les_positions(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        pos = position("A", entree=E0, stop=S0, unites=10, theme="industrie", date_entree=FIN.isoformat(), sessions=1)
+        etat = avec_positions(etat, pos)
+        for jour in ("2026-12-01", "2026-12-03"):
+            po.enregistrer_violation(etat, jour, "ORDRE_SANS_STOP", "test")
+        etat["propositions"]["PA-E"] = proposition_en_attente("E", date_prevue="2026-12-08", expire="2026-12-09")
+        res = po.evaluer(PARAMS, po.sceller(etat), collecte_a(JOURS[0], scenario(LIGNES_CYCLE), tenus=("A",)))
+        self.assertEqual(types(res), ["ARRET_POCHE", "ENTREE_ANNULEE"])
+        self.assertEqual(res["evenements"][1]["detail"], "ANNULEE_FREIN_ARRET_POCHE")
+        self.assertTrue(res["etat"]["arret"]["actif"])
+        self.assertEqual(len(res["etat"]["positions"]), 1)                                       # la position garde son stop
+        self.assertEqual(res["etat"]["propositions"], {})
+        self.assertIn("ARRÊT de la poche", po.rapport(PARAMS, res))
+        texte = {n["id"]: n for n in po.composer_notifications(res)}
+        self.assertTrue(any("ARRÊT" in n["push"] for n in texte.values()))
+        again = po.evaluer(PARAMS, res["etat"], collecte_a(JOURS[1], scenario(LIGNES_CYCLE), tenus=("A",)))
+        self.assertEqual(again["mode"]["mode"], "OFFICIEL")
+        self.assertNotIn("ARRET_POCHE", types(again))                                           # l'alerte n'est donnée qu'une fois
+        self.assertTrue(again["etat"]["arret"]["actif"])
+
+
+class TestRevueDouzeMois(unittest.TestCase):
+    def etat_avec_historique(self, depart, idx_depart, eq=10000.0):
+        etat = po.etat_vide(PARAMS, seance=dt.date(2026, 12, 3))
+        etat["historique"] = [{"d": depart, "eq": eq, "verse": 0.0, "idx": idx_depart}]
+        return po.sceller(etat)
+
+    def test_poche_sous_l_indice_apres_douze_mois(self):
+        etat = self.etat_avec_historique("2025-11-28", 100.0)                 # indice à ≈ 113,8 le 04/12/2026, poche inchangée
+        res = po.evaluer(PARAMS, etat, COLLECTE)
+        pf = res["indicateurs"]["performance"]
+        self.assertTrue(pf["disponible"])
+        self.assertGreaterEqual(pf["mois"], 12)
+        self.assertLess(pf["poche"], pf["indice"])
+        self.assertEqual(types(res), ["REVUE_12_MOIS"])
+        self.assertEqual([e["type"] for e in res["a_envoyer"]], ["REVUE_12_MOIS"])
+        self.assertEqual(res["etat"]["suivi"]["revue_12m_k"], 1)
+        self.assertTrue(res["etat"]["suivi"]["revues_12m"][0]["sous_indice"])
+        self.assertIn("Revue des 12 mois", po.rapport(PARAMS, res))
+        # une seule fois : ni le lendemain, ni après la purge de l'évènement
+        series = scenario(LIGNES_CYCLE)
+        suite = po.evaluer(PARAMS, res["etat"], collecte_a(JOURS[0], series))
+        self.assertNotIn("REVUE_12_MOIS", types(suite))
+        tard = po.evaluer(PARAMS, reseller(suite["etat"], evenements=[]), collecte_a(JOURS[1], series))
+        self.assertNotIn("REVUE_12_MOIS", types(tard))
+        self.assertEqual(tard["etat"]["suivi"]["revue_12m_k"], 1)
+
+    def test_poche_au_dessus_de_l_indice_aucune_revue(self):
+        etat = self.etat_avec_historique("2025-11-28", 200.0)                  # indice en baisse de 43 %
+        res = po.evaluer(PARAMS, etat, COLLECTE)
+        self.assertEqual(types(res), [])
+        self.assertEqual(res["etat"]["suivi"]["revue_12m_k"], 1)               # l'échéance est consignée, sans revue
+        self.assertFalse(res["etat"]["suivi"]["revues_12m"][0]["sous_indice"])
+
+    def test_avant_douze_mois(self):
+        res = po.evaluer(PARAMS, self.etat_avec_historique("2026-03-06", 100.0), COLLECTE)
+        self.assertEqual((types(res), res["etat"]["suivi"]["revue_12m_k"]), ([], 0))
+        self.assertLess(res["indicateurs"]["performance"]["mois"], 12)
+
+    def test_frontiere_des_douze_mois(self):
+        for depart, k, mois in (("2026-01-02", 0, 11.0), ("2025-12-05", 0, 11.9), ("2025-12-04", 0, 11.9), ("2025-12-03", 1, 12.0)):
+            res = po.evaluer(PARAMS, self.etat_avec_historique(depart, 100.0), COLLECTE)
+            self.assertEqual(res["etat"]["suivi"]["revue_12m_k"], k, depart)
+            self.assertEqual(types(res), ["REVUE_12_MOIS"] if k else [], depart)
+            self.assertGreaterEqual(res["indicateurs"]["performance"]["mois"], mois, depart)
+
+    def test_vingt_quatre_mois(self):
+        etat = reseller(self.etat_avec_historique("2024-11-29", 60.0), suivi={"revue_12m_k": 1, "revues_12m": []})
+        res = po.evaluer(PARAMS, etat, COLLECTE)
+        self.assertEqual(res["etat"]["suivi"]["revue_12m_k"], 2)
+        self.assertEqual(res["etat"]["suivi"]["revues_12m"][0]["k"], 2)
+
+    def test_le_controle_ne_consigne_rien(self):
+        premier = po.evaluer(PARAMS, self.etat_avec_historique("2026-03-06", 100.0), COLLECTE)
+        etat = reseller(premier["etat"], historique=[{"d": "2025-01-03", "eq": 10000.0, "verse": 0.0, "idx": 50.0}])
+        res = po.evaluer(PARAMS, etat, COLLECTE)                               # séance déjà traitée
+        self.assertEqual((res["mode"]["mode"], types(res), res["etat"]["suivi"]["revue_12m_k"]), ("CONTROLE", [], 0))
+
+    def test_chainage_dietz_et_flux_neutralises(self):
+        pts = [{"d": "2026-01-02", "eq": 10000.0, "verse": 0.0, "idx": 100.0},
+               {"d": "2026-01-09", "eq": 10100.0, "verse": 0.0, "idx": 101.0},
+               {"d": "2026-01-16", "eq": 11200.0, "verse": 1000.0, "idx": 102.0}]
+        rp, ri = po.chainer_points(pts)
+        self.assertAlmostEqual(rp, 1.01 * (1 + 100 / 10600) - 1, places=12)               # le versement de 1 000 ne compte pas
+        self.assertAlmostEqual(ri, 1.02 - 1, places=12)
+        etat = copy.deepcopy(etat_neuf())
+        etat["historique"] = pts
+        etat["capital"]["verse_total"] = 1000.0
+        pf = po.performance(etat, None, None)
+        self.assertEqual((pf["points"], pf["depuis"], pf["jusqu_au"]), (3, "2026-01-02", "2026-01-16"))
+        self.assertAlmostEqual(pf["poche"], rp, places=5)
+        self.assertAlmostEqual(pf["ecart"], rp - ri, places=5)
+        self.assertAlmostEqual(pf["mois"], 14 / 30.4375, places=2)
+
+    def test_point_virtuel_de_la_seance_courante_et_points_sans_indice(self):
+        etat = copy.deepcopy(etat_neuf())
+        etat["historique"] = [{"d": "2026-01-02", "eq": 10000.0, "verse": 0.0, "idx": 100.0},
+                              {"d": "2026-01-09", "eq": 10050.0, "verse": 0.0, "idx": None}]
+        etat["capital"]["cash"] = 10200.0
+        self.assertEqual(po.performance(etat, None, None), {"disponible": False, "mois": 0.0, "points": 1})
+        pf = po.performance(etat, dt.date(2026, 1, 16), 103.0)
+        self.assertEqual((pf["points"], pf["jusqu_au"]), (2, "2026-01-16"))
+        self.assertAlmostEqual(pf["poche"], 0.02, places=6)
+        self.assertAlmostEqual(pf["indice"], 0.03, places=6)
+        self.assertEqual(po.performance(po.etat_vide(PARAMS), None, None)["disponible"], False)
+
+
+class TestOrdresRapportNotifications(unittest.TestCase):
+    def etat_charge(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        etat = avec_positions(etat,
+                              position("A", entree=50.0, stop=48.0, unites=10, theme="industrie", dernier=51.0),
+                              position("B", entree=80.0, stop=78.0, unites=10, theme="luxe", tp1_pris=True, dernier=90.0,
+                                       ordre_sortie={"raison": "SORTIE_TEMPS", "depuis": "2026-12-04"}))
+        etat["positions"]["PO-B"]["stop"] = 82.0
+        etat["propositions"]["PA-E"] = proposition_en_attente("E", theme="monde")
+        return po.sceller(etat)
+
+    def test_ordres_actifs(self):
+        o = po.ordres_actifs(self.etat_charge())
+        self.assertEqual([a["cle"] for a in o["achats"]], ["E"])
+        a = o["achats"][0]
+        self.assertEqual((a["unites"], a["limite"], a["a_partir_du"], a["jusqu_au"], a["stop_a_poser"]), (20, 50.5, "2026-12-07", "2026-12-08", 48.0))
+        pa, pb = o["positions"]
+        self.assertEqual((pa["cle"], pa["tp1"], pa["vente_a_l_ouverture"], pa["r_latent"]), ("A", {"prix": 54.0, "unites": 5}, None, 0.5))
+        self.assertEqual((pb["cle"], pb["tp1"], pb["vente_a_l_ouverture"], pb["stop"]), ("B", None, "SORTIE_TEMPS", 82.0))
+        self.assertEqual(po.ordres_actifs(po.etat_vide(PARAMS)), {"achats": [], "positions": []})
+
+    def test_les_ordres_suivent_l_instantane_apres_chaque_seance(self):
+        series, etat = scenario(LIGNES_CYCLE), etat_a_fin(PROP_A)
+        avant = po.ordres_actifs(etat)
+        self.assertEqual(len(avant["achats"]), 1)
+        etat, res = derouler(etat, series, JOURS[:2])
+        o = res[0]["ordres"]
+        self.assertEqual((o["achats"], len(o["positions"])), ([], 1))
+        self.assertEqual(o["positions"][0]["tp1"]["unites"], etat["positions"][o["positions"][0]["id"]]["tp1_unites"])
+        self.assertIsNone(res[1]["ordres"]["positions"][0]["tp1"])                       # objectif pris : plus d'ordre TP1
+        self.assertGreater(res[1]["ordres"]["positions"][0]["stop"], res[0]["ordres"]["positions"][0]["stop"])
+
+    def test_rapport_complet(self):
+        series, etat = scenario(LIGNES_CYCLE), etat_a_fin(PROP_A)
+        etat, res = derouler(etat, series, JOURS[:1])
+        r1 = po.rapport(PARAMS, res[0])
+        for attendu in ("SIMULATION (papier)", "Aucun ordre n'a été passé", "**Valeur de la poche**", "**Positions ouvertes (1)**",
+                        "| A | systematique |", "**Ce qui a changé**", "Entrée simulée · A", "**À avoir en place avant l'ouverture du 08/12**",
+                        "(TP1)", "**Indicateurs en R**", "**Face à l'indice**", "**Freins**", "run n° 2"):
+            self.assertIn(attendu, r1)
+        etat, res = derouler(etat, series, JOURS[1:4])
+        r4 = po.rapport(PARAMS, res[-1])
+        for attendu in ("**Trades clôturés**", "Position clôturée · A", "Aucune position.", "Rien à placer.", "séance du 10/12/2026"):
+            self.assertIn(attendu, r4)
+        for r in (r1, r4):
+            self.assertNotIn("[[AGENT", r)
+            for interdit in ("None", "nan", "inf", "{", "}"):
+                self.assertNotIn(interdit, r)
+        self.assertIn("Stop relevé", po.rapport(PARAMS, res[0]))
+        self.assertRegex(po.rapport(PARAMS, res[0]), r"Stop relevé · A : 83,22 → 8\d,\d\d")
+
+    def test_rapport_lecture_statistique(self):
+        res = po.evaluer(PARAMS, po.etat_vide(PARAMS), COLLECTE)
+        self.assertIn("0 trade(s) clos sur 40", po.rapport(PARAMS, res))
+        etat = copy.deepcopy(res["etat"])
+        c = etat["compteurs"]
+        c.update({"n": 45, "gagnants": 25, "perdants": 20, "somme_r": 4.0, "somme_r2": 60.0, "gains_r": 40.0, "pertes_r": 36.0})
+        res2 = po.evaluer(PARAMS, po.sceller(etat), COLLECTE)
+        self.assertIn("moins de 2 erreurs-types de zéro", po.rapport(PARAMS, res2))
+        c.update({"somme_r": 40.0, "somme_r2": 90.0})
+        res3 = po.evaluer(PARAMS, po.sceller(etat), COLLECTE)
+        self.assertNotIn("moins de 2 erreurs-types", po.rapport(PARAMS, res3))
+        self.assertNotIn("sur 40 nécessaires", po.rapport(PARAMS, res3))
+
+    def test_rapport_blocage(self):
+        etat = etat_a_fin(PROP_A)
+        res = po.evaluer(PARAMS, etat, collecte_a(JOURS[0], scenario(LIGNES_CYCLE)))
+        r = po.rapport(PARAMS, res)
+        for attendu in ("mode BLOQUE_DONNEES", "**Séance non traitée : données douteuses.**", "  - A : CLOTURE_NON_RECOUPEE",
+                        "Séance non traitée (données)", "ACHAT A (systematique)"):
+            self.assertIn(attendu, r)
+
+    def test_notifications(self):
+        series, etat = scenario(LIGNES_CYCLE), etat_a_fin(PROP_A)
+        textes = []
+        for d in JOURS[:4]:
+            res = po.evaluer(PARAMS, etat, collecte_a(d, series, tenus=("A",)))
+            etat = res["etat"]
+            n = po.composer_notifications(res)
+            self.assertEqual([x["id"] for x in n], [e["id"] for e in res["a_envoyer"]])
+            textes += n
+        self.assertEqual(len(textes), 2)                                                       # entrée simulée, clôture
+        for t in textes:
+            self.assertLess(len(t["push"]), 200)
+            self.assertTrue(t["push"].startswith(f"[{t['id']}] PO A"))
+            self.assertNotIn("€", t["push"])                                                  # aucun montant sur l'écran verrouillé
+            self.assertNotIn("[[AGENT", t["message"])
+            self.assertIn("Aucun ordre n'a été passé", t["message"])
+        self.assertIn("achat simulé exécuté", textes[0]["push"])
+        self.assertIn("€", textes[0]["message"])
+        self.assertIn("position clôturée", textes[1]["push"])
+        self.assertRegex(textes[1]["push"], r"\+1,\d\d R")
+
+    def test_push_tronque_a_moins_de_200_caracteres(self):
+        ev = po._evenement("2026-12-07", "ENTREE_EXECUTEE", "X" * 300, "d", {"jambe": "systematique"}, "2026-12-07T17:00:00+00:00")
+        n = po.composer_notifications({"a_envoyer": [ev], "mode": {"seance_cible": "2026-12-07"}})
+        self.assertEqual(len(n[0]["push"]), 199)
+        self.assertTrue(n[0]["push"].startswith(f"[{ev['id']}] PO XXX"))
+
+    def test_notification_de_chaque_type(self):
+        c = "2026-12-07T17:00:00+00:00"
+        e = lambda t, **kw: po._evenement("2026-12-07", t, kw.pop("cle", "A"), kw.pop("detail", "x"), kw.pop("donnees", {}), c)
+        cas = {"ENTREE_EXECUTEE": e("ENTREE_EXECUTEE", donnees={"jambe": "systematique", "unites": 5, "prix": 10.0, "stop": 9.0, "tp1": 12.0, "risque_eur": 5.0}),
+               "ENTREE_ANNULEE": e("ENTREE_ANNULEE", detail="ANNULEE_ECART"), "SORTIE_PLANIFIEE": e("SORTIE_PLANIFIEE", detail="SORTIE_TEMPS"),
+               "POSITION_CLOTUREE": e("POSITION_CLOTUREE", donnees={"R_net": -1.1, "raison": "STOP", "date_entree": "2026-12-01", "entree": 10.0,
+                                                                    "sortie_moy": 9.0, "sessions": 4, "pnl_eur": -5.0}),
+               "DISJONCTEUR_RISQUE_DIVISE": e("DISJONCTEUR_RISQUE_DIVISE", cle=""), "DISJONCTEUR_GEL": e("DISJONCTEUR_GEL", cle=""),
+               "JAMBE_SUSPENDUE": e("JAMBE_SUSPENDUE", cle=""), "ARRET_POCHE": e("ARRET_POCHE", cle=""),
+               "DONNEE_BLOQUANTE": e("DONNEE_BLOQUANTE", cle="", donnees={"blocages": [{"cle": "A", "motifs": ["BARRE_ABSENTE"], "detail": "d"}]}),
+               "RATTRAPAGE_TROP_LONG": e("RATTRAPAGE_TROP_LONG", cle=""), "REVUE_12_MOIS": e("REVUE_12_MOIS", cle="")}
+        self.assertEqual(set(cas), po.EVENEMENTS_NOTIFIES)                                      # chaque type notifié a son texte
+        for type_, ev in cas.items():
+            self.assertTrue(ev["notifier"], type_)
+            push, message = po._texte_notification(ev)
+            self.assertLess(len(f"[{ev['id']}] " + push), 200, type_)
+            self.assertNotIn("€", push, type_)
+            self.assertNotIn("None", push + message, type_)
+            self.assertTrue(message.startswith("**PO · "), type_)
+        for t in ("TP1_ATTEINT", "STOP_RELEVE", "STOP_TOUCHE", "SORTIE_EXECUTEE", "ENTREE_NON_EXECUTEE", "PROPOSITION_EXPIREE", "DISJONCTEUR_NORMAL"):
+            self.assertFalse(e(t)["notifier"], t)
+
+
+class TestEnregistrement(unittest.TestCase):
+    def test_proposition_valide_retenue(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        res = po.enregistrer(PARAMS, etat, COLLECTE, proposition())
+        self.assertTrue(res["validation"]["valide"])
+        self.assertEqual(res["enregistree"]["id"], res["validation"]["id"])
+        self.assertEqual(list(res["etat"]["propositions"]), [res["validation"]["id"]])
+        self.assertEqual((res["etat"]["run_seq"], res["etat_modifie"]), (1, True))
+        self.assertEqual(res["sauvegardes"], [etat])
+        self.assertTrue(po.verifier_etat(res["etat"])["ok"])
+        self.assertEqual(etat["propositions"], {})                                             # l'entrée n'est pas modifiée
+        again = po.enregistrer(PARAMS, res["etat"], COLLECTE, proposition())                  # même proposition : même identifiant, pas de doublon
+        self.assertEqual(list(again["etat"]["propositions"]), list(res["etat"]["propositions"]))
+
+    def test_proposition_rejetee_laisse_l_etat_intact(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        res = po.enregistrer(PARAMS, etat, COLLECTE, proposition(these=""), [etat])
+        self.assertFalse(res["validation"]["valide"])
+        self.assertEqual((res["enregistree"], res["etat_modifie"], res["etat"]), (None, False, etat))
+        self.assertEqual(res["sauvegardes"], [etat])
+
+    def test_etat_en_retard_refuse(self):
+        res = po.enregistrer(PARAMS, po.etat_vide(PARAMS, seance=dt.date(2026, 12, 3)), COLLECTE, proposition())
+        self.assertEqual([r["code"] for r in res["validation"]["rejets"]], ["ETAT_NON_A_JOUR"])
+        self.assertIsNone(res["enregistree"])
+
+    def test_etat_illisible(self):
+        casse = copy.deepcopy(po.etat_vide(PARAMS, seance=FIN))
+        casse["capital"]["cash"] = 1.0
+        with self.assertRaises(po.ErreurEtat):
+            po.enregistrer(PARAMS, casse, COLLECTE, proposition())
+        res = po.enregistrer(PARAMS, casse, COLLECTE, proposition(), [po.etat_vide(PARAMS, seance=FIN)])
+        self.assertEqual((res["origine_etat"], res["enregistree"] is not None), ("SAUVEGARDE_1", True))
+
+    def test_les_limites_comptent_les_propositions_enregistrees(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        r1 = po.enregistrer(PARAMS, etat, COLLECTE, proposition())
+        e2 = proposition(cle="E", entree=round(derniere_cloture(SER_E), 2), stop=bas(0.9 * derniere_cloture(SER_E)))
+        r2 = po.enregistrer(PARAMS, r1["etat"], COLLECTE, e2)
+        self.assertEqual(len(r2["etat"]["propositions"]) if r2["enregistree"] else len(r1["etat"]["propositions"]), len(r2["etat"]["propositions"]))
+        pas_deux = po.enregistrer(PARAMS, r1["etat"], COLLECTE, proposition(cle="B"))
+        self.assertIn("SETUP_NON_VALIDE", [r["code"] for r in pas_deux["validation"]["rejets"]])
+
+
+class TestDecisions(unittest.TestCase):
+    def decider(self, etat, type_, **kw):
+        return po.decider(PARAMS, etat, {"type": type_, "date": "2026-12-04", **kw})
+
+    def test_versement_et_retrait(self):
+        etat = etat_neuf()
+        r = self.decider(etat, "VERSEMENT", montant="500", motif="apport mensuel")
+        e = r["etat"]
+        self.assertEqual((e["capital"]["cash"], e["capital"]["hwm"], e["capital"]["verse_total"]), (10500.0, 10500.0, 500.0))
+        self.assertEqual((e["run_seq"], r["etat_modifie"], r["sauvegardes"]), (1, True, [etat]))
+        self.assertEqual(e["revues"][-1], {"date": "2026-12-04", "type": "VERSEMENT", "motif": "500.00 EUR : apport mensuel"})
+        self.assertEqual(po.drawdown_poche(e), 0.0)
+        self.assertEqual(self.decider(e, "RETRAIT", montant=200.0)["etat"]["capital"]["verse_total"], 300.0)
+        self.assertTrue(po.verifier_etat(e)["ok"])
+        for mauvais in (0, -5, "abc", None, float("nan")):
+            with self.assertRaises(ValueError):
+                self.decider(etat, "VERSEMENT", montant=mauvais)
+        with self.assertRaises(ValueError):
+            self.decider(etat, "RETRAIT", montant=10001)                                      # plus que le cash
+
+    def test_decision_refusee_ne_modifie_rien(self):
+        etat = po.sceller(etat_a_fin(PROP_A))
+        copie = copy.deepcopy(etat)
+        refus = [("LEVER_GEL", {"motif": "m"}), ("LEVER_SUSPENSION", {"motif": "m"}), ("LEVER_ARRET", {"motif": "m"}),
+                 ("ABANDON_PROPOSITION", {"id": "inconnue", "motif": "m"}), ("ABANDON_PROPOSITION", {"motif": "m"}),
+                 ("SORTIE_PLANIFIEE", {"id": "inconnue", "motif": "m"}), ("VIOLATION", {}), ("VIOLATION", {"code": "  "}),
+                 ("N_IMPORTE_QUOI", {})]
+        for type_, kw in refus:
+            with self.assertRaises(ValueError, msg=type_):
+                self.decider(etat, type_, **kw)
+        with self.assertRaises(ValueError):
+            po.decider(PARAMS, etat, {"type": "VERSEMENT", "date": "pas une date", "montant": 1})
+        with self.assertRaises(ValueError):
+            po.decider(PARAMS, etat, {"type": "VERSEMENT", "montant": 1})
+        pid = next(iter(etat["propositions"]))
+        with self.assertRaises(ValueError):
+            self.decider(etat, "ABANDON_PROPOSITION", id=pid)                                 # motif obligatoire
+        self.assertEqual(etat, copie)
+
+    def test_abandon_d_une_proposition(self):
+        etat = etat_a_fin(PROP_A)
+        pid = next(iter(etat["propositions"]))
+        r = self.decider(etat, "ABANDON_PROPOSITION", id=pid, motif="ordre non placé")
+        self.assertEqual(r["etat"]["propositions"], {})
+        self.assertEqual(r["etat"]["revues"][-1]["type"], "ABANDON_PROPOSITION")
+        self.assertIn("retirer l'ordre d'achat", r["effets"][0])
+
+    def test_sorties_planifiees(self):
+        etat = avec_positions(po.etat_vide(PARAMS, seance=FIN), position("A", theme="industrie"))
+        r = self.decider(etat, "SORTIE_PLANIFIEE", id="PO-A", raison="DECISION_UTILISATEUR", motif="besoin de liquidités")
+        self.assertEqual(r["etat"]["positions"]["PO-A"]["ordre_sortie"], {"raison": "DECISION_UTILISATEUR", "depuis": "2026-12-04"})
+        self.assertEqual(r["etat"]["revues"][-1]["type"], "SORTIE_PLANIFIEE")
+        for kw in ({"id": "PO-A", "motif": "m", "raison": "AUTRE"}, {"id": "PO-A", "raison": "REVUE"}):
+            with self.assertRaises(ValueError):
+                self.decider(etat, "SORTIE_PLANIFIEE", **kw)
+        with self.assertRaises(ValueError):
+            self.decider(r["etat"], "SORTIE_PLANIFIEE", id="PO-A", raison="REVUE", motif="m")      # déjà planifiée
+        self.assertEqual(self.decider(etat, "SORTIE_PLANIFIEE", id="PO-A", motif="m")["etat"]["positions"]["PO-A"]["ordre_sortie"]["raison"],
+                         "DECISION_UTILISATEUR")
+
+    def test_deux_violations_arretent_la_poche_et_annulent_les_propositions(self):
+        etat = etat_a_fin(PROP_A)
+        r1 = self.decider(etat, "VIOLATION", code="ORDRE_SANS_STOP", detail="achat sans stop natif")
+        self.assertFalse(r1["etat"]["arret"]["actif"])
+        self.assertEqual(len(r1["etat"]["propositions"]), 1)
+        r2 = self.decider(r1["etat"], "VIOLATION", code="TAILLE_HORS_PLAN")
+        self.assertTrue(r2["etat"]["arret"]["actif"])
+        self.assertEqual(r2["etat"]["propositions"], {})
+        self.assertTrue(any("ARRÊT" in x for x in r2["effets"]))
+        self.assertTrue(any("annulée" in x and "arrêt de la poche" in x for x in r2["effets"]))
+        r3 = self.decider(r2["etat"], "LEVER_ARRET", motif="revue faite")
+        self.assertFalse(r3["etat"]["arret"]["actif"])
+        self.assertEqual(r3["etat"]["revues"][-1]["type"], "LEVEE_ARRET")
+
+    def test_levee_de_suspension(self):
+        etat = po.etat_vide(PARAMS)
+        etat["compteurs"]["par_jambe"]["discretionnaire"]["somme_r"] = -6.0
+        po.maj_garde_fous(etat, PARAMS, "2026-12-03")
+        r = self.decider(po.sceller(etat), "LEVER_SUSPENSION", motif="revue faite")
+        self.assertEqual(r["etat"]["suspensions"]["discretionnaire"], {"active": False, "depuis": None, "r_ref": -6.0})
+
+    def test_etat_illisible_et_sauvegarde(self):
+        casse = copy.deepcopy(etat_neuf())
+        casse["capital"]["cash"] = 1.0
+        with self.assertRaises(po.ErreurEtat):
+            self.decider(casse, "VERSEMENT", montant=1)
+        r = po.decider(PARAMS, casse, {"type": "VERSEMENT", "date": "2026-12-04", "montant": 1}, [etat_neuf()])
+        self.assertEqual((r["origine_etat"], r["etat"]["capital"]["cash"]), ("SAUVEGARDE_1", 10001.0))
+
+
+class TestSimulationAleatoire(unittest.TestCase):
+    """Marches aléatoires à graines fixes : l'état reste cohérent à chaque séance, quoi qu'il arrive."""
+
+    def proposer(self, etat, res, d, series, rng):
+        """Proposition discrétionnaire du soir sur une valeur libre, à partir des mesures du scan (le code dimensionne)."""
+        faites = 0
+        for cle in ("A", "E"):
+            if rng.random() > 0.5 or any(x["cle"] == cle for x in list(etat["positions"].values()) + list(etat["propositions"].values())):
+                continue
+            v = res["scan"]["verdicts"][cle]
+            if not v["stop_suggere"]:
+                continue
+            tenus = tuple(sorted({x["cle"] for x in etat["positions"].values()} | {x["cle"] for x in etat["propositions"].values()} | {cle}))
+            prop = {"cle": cle, "jambe": "discretionnaire", "entree": round(v["entree_ref"], 2), "stop": bas(v["stop_suggere"]),
+                    "conviction": 0.8, "sources": ["synthétique"], "invalidation": "clôture sous le stop",
+                    "these": "marche aléatoire", "contre_these": "marche aléatoire"}
+            r = po.enregistrer(PARAMS, etat, collecte_a(d, series, tenus=tenus), prop)
+            if r["enregistree"]:
+                etat, faites = r["etat"], faites + 1
+        return etat, faites
+
+    def invariants(self, etat):
+        self.assertEqual(po.verifier_etat(etat), {"ok": True, "erreurs": []})
+        self.assertGreaterEqual(etat["capital"]["cash"], -1e-6)                                # jamais de levier
+        self.assertAlmostEqual(po.equity(etat), valeur_attendue(etat), delta=0.05)
+        self.assertLessEqual(len(etat["positions"]), PARAMS["risque"]["max_lignes"])
+        for x in etat["positions"].values():
+            self.assertLess(x["stop"], x["dernier_cours"])
+            self.assertGreaterEqual(x["stop"], x["stop_initial"])
+            self.assertTrue(1 <= x["unites"] <= x["unites_init"])
+        self.assertEqual(etat["compteurs"]["n"], etat["compteurs"]["gagnants"] + etat["compteurs"]["perdants"]
+                         + sum(1 for t in etat["journal"] if t["R_net"] == 0))
+
+    def test_invariants_et_rattrapage_sur_marches_aleatoires(self):
+        trades, enregistrees, rattrapes = 0, 0, 0
+        for graine in (1, 2, 3, 4):
+            rng, n = random.Random(graine), 45
+            series = {"A": prolonger_marche(SER_A, n, 0.0005, 0.016, graine), "E": prolonger_marche(SER_E, n, 0.0, 0.014, graine + 10),
+                      "B": SER_B, "C": SER_C, "D": SER_D, "IDX": prolonger_indice(IDX, n)}
+            etat, jours, instantane = po.etat_vide(PARAMS, seance=FIN), apres_fin(n), None
+            for i, d in enumerate(jours):
+                tenus = tuple(sorted({x["cle"] for x in etat["positions"].values()} | {x["cle"] for x in etat["propositions"].values()}))
+                col = collecte_a(d, series, tenus=tenus)
+                res = po.evaluer(PARAMS, etat, col)
+                self.assertEqual(res["mode"]["mode"], "OFFICIEL")
+                etat = res["etat"]
+                self.invariants(etat)
+                controle = po.evaluer(PARAMS, etat, col)                                       # rejouer la même séance ne change rien
+                self.assertEqual((controle["mode"]["mode"], controle["etat_modifie"], controle["etat"]), ("CONTROLE", False, etat))
+                if instantane is None and i >= 8 and (etat["positions"] or etat["propositions"]):
+                    instantane = (copy.deepcopy(etat), i)                                      # point de départ du test de rattrapage
+                if i < n - 12 and instantane is None or i < 12:
+                    etat, f = self.proposer(etat, res, d, series, rng)
+                    enregistrees += f
+            trades += len(etat["journal"]) + len(etat["positions"])
+            if instantane:
+                depart, i0 = instantane
+                quotidien, _ = derouler(depart, series, jours[i0 + 1:i0 + 11], tenus=("A", "E"))
+                res = po.evaluer(PARAMS, depart, collecte_a(jours[i0 + 10], series, tenus=("A", "E")))
+                self.assertEqual(sans_bruit(res["etat"]), sans_bruit(quotidien), graine)
+                rattrapes += 1
+        self.assertGreaterEqual(enregistrees, 3)
+        self.assertGreaterEqual(trades, 2)
+        self.assertGreaterEqual(rattrapes, 1)
+
+
+class TestCommandesPhase2(_AideCommandes, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.series = scenario(LIGNES_CYCLE)
+        self.sortie = os.path.join(self.d, "sortie")
+        self.etat = os.path.join(self.sortie, "etat_poche.json")
+
+    def collecte_du(self, d, **kw):
+        chemin = os.path.join(self.d, f"collecte_{d.isoformat()}.json")
+        with open(chemin, "w", encoding="utf-8") as f:
+            json.dump(collecte_a(d, self.series, **kw), f)
+        return chemin
+
+    def initial(self):
+        code, out = self.lancer("etat-initial", *self.communs(etat=False), "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["derniere_seance"], "2026-12-04")
+
+    def enregistrer(self):
+        code, out = self.lancer("enregistrer-proposition", *self.communs(), "--collecte", self.collecte, "--proposition", self.prop,
+                                "--sortie", self.sortie)
+        self.assertEqual(code, 0, out)
+        r = json.loads(out)
+        self.assertEqual((r["valide"], r["enregistree"], r["etat_modifie"]), (True, True, True))
+        return r
+
+    def evaluer(self, d, attendu=0, **kw):
+        code, out = self.lancer("evaluer", *self.communs(), "--collecte", self.collecte_du(d, **kw), "--sortie", self.sortie)
+        self.assertEqual(code, attendu, out)
+        return json.loads(out)
+
+    def test_chaine_quotidienne_complete(self):
+        self.initial()
+        self.assertTrue(lire(self.etat, "ascii").isascii())
+        self.enregistrer()
+        r = self.evaluer(JOURS[0], tenus=("A",))
+        self.assertEqual((r["mode"], r["seances_traitees"], r["positions"], r["propositions"], r["a_envoyer"]), ("OFFICIEL", ["2026-12-07"], 1, 0, 1))
+        for nom in ("etat_poche.json", "sauvegardes_poche.json", "resultat_poche.json", "notifications_poche.json", "kpi.json", "ordres.json",
+                    "scan.json", "rapport_poche.md"):
+            self.assertTrue(os.path.exists(os.path.join(self.sortie, nom)), nom)
+        self.assertTrue(lire(self.etat, "ascii").isascii())
+        self.assertTrue(lire(os.path.join(self.sortie, "sauvegardes_poche.json"), "ascii").isascii())
+        notifs = lire_json(os.path.join(self.sortie, "notifications_poche.json"))
+        self.assertEqual(len(notifs), 1)
+        self.assertIn("achat simulé exécuté", notifs[0]["push"])
+        self.assertIn("Entrée simulée", lire(os.path.join(self.sortie, "rapport_poche.md")))
+        self.assertEqual(lire_json(os.path.join(self.sortie, "ordres.json"))["positions"][0]["cle"], "A")
+        self.assertEqual(lire_json(os.path.join(self.sortie, "kpi.json"))["valeur"]["investi_pct"] > 0, True)
+        code, out = self.lancer("verifier-etat", "--etat", self.etat, "--coeur", CHEMIN_COEUR)
+        self.assertEqual(code, 0, out)
+        # séance déjà traitée : contrôle, état identique
+        avant = lire(self.etat, "ascii")
+        r = self.evaluer(JOURS[0], tenus=("A",))
+        self.assertEqual((r["mode"], r["etat_modifie"], r["a_envoyer"]), ("CONTROLE", False, 0))
+        self.assertEqual(lire(self.etat, "ascii"), avant)
+        # rattrapage de trois séances d'un coup
+        r = self.evaluer(JOURS[3], tenus=("A",))
+        self.assertEqual((r["mode"], r["seances_traitees"], r["positions"]), ("RATTRAPAGE", ["2026-12-08", "2026-12-09", "2026-12-10"], 0))
+        self.assertEqual(lire_json(os.path.join(self.sortie, "kpi.json"))["global"]["n"], 1)
+
+    def test_donnees_bloquantes_code_6(self):
+        self.initial()
+        self.enregistrer()
+        r = self.evaluer(JOURS[0], attendu=6)                                       # aucune clôture recoupée pour la ligne à exécuter
+        self.assertEqual((r["mode"], r["etat_modifie"], r["a_envoyer"], r["candidats"]), ("BLOQUE_DONNEES", True, 1, []))
+        self.assertIn("Séance non traitée", lire(os.path.join(self.sortie, "rapport_poche.md")))
+        self.assertEqual(lire_json(self.etat, "ascii")["derniere_seance"], "2026-12-04")
+        r = self.evaluer(JOURS[0], tenus=("A",))                                    # données corrigées : la séance est traitée
+        self.assertEqual((r["mode"], r["positions"]), ("OFFICIEL", 1))
+
+    def test_etat_illisible_restaure_ou_refuse(self):
+        self.initial()
+        self.enregistrer()
+        self.evaluer(JOURS[0], tenus=("A",))
+        contenu = lire_json(self.etat, "ascii")
+        contenu["capital"]["cash"] = 1.0
+        with open(self.etat, "w", encoding="ascii") as f:
+            f.write(C.texte_journal(contenu))
+        sauvegardes = os.path.join(self.sortie, "sauvegardes_poche.json")
+        code, out = self.lancer("evaluer", *self.communs(), "--collecte", self.collecte_du(JOURS[0], tenus=("A",)), "--sortie", self.sortie)
+        self.assertEqual(code, 4)
+        self.assertEqual(json.loads(out)["erreur"], "état refusé")
+        code, out = self.lancer("evaluer", *self.communs(), "--sauvegardes", sauvegardes,
+                                "--collecte", self.collecte_du(JOURS[0], tenus=("A",)), "--sortie", self.sortie)
+        self.assertEqual(code, 0, out)
+        r = json.loads(out)
+        self.assertEqual((r["origine_etat"], r["mode"], r["positions"]), ("SAUVEGARDE_1", "OFFICIEL", 1))
+        self.assertIn("restauré", lire(os.path.join(self.sortie, "rapport_poche.md")))
+
+    def test_mode_reel_refuse_code_2(self):
+        reel = {**PRIVES, "mode": "reel"}
+        with open(self.params, "w", encoding="utf-8") as f:
+            json.dump(reel, f)
+        h = C.empreinte(reel)
+        code, out = self.lancer("etat-initial", *self.communs(etat=False, empreinte_params=h), "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(code, 0, out)
+        code, out = self.lancer("evaluer", *self.communs(empreinte_params=h), "--collecte", self.collecte_du(JOURS[0]), "--sortie", self.sortie)
+        self.assertEqual(code, 2)
+        self.assertIn("reel", json.loads(out)["erreur"])
+        self.assertFalse(os.path.exists(os.path.join(self.sortie, "rapport_poche.md")))
+
+    def test_decisions(self):
+        self.initial()
+        code, out = self.lancer("decision", *self.communs(), "--type", "VERSEMENT", "--date", "2026-12-04", "--montant", "500",
+                                "--motif", "apport", "--sortie", self.sortie)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["run_seq"], 1)
+        self.assertEqual(lire_json(self.etat, "ascii")["capital"]["verse_total"], 500.0)
+        self.assertEqual(lire_json(os.path.join(self.sortie, "decision.json"))["effets"][0][:9], "versement")
+        code, out = self.lancer("decision", *self.communs(), "--type", "LEVER_GEL", "--date", "2026-12-04", "--motif", "x", "--sortie", self.sortie)
+        self.assertEqual(code, 1)
+        self.assertIn("aucun gel", json.loads(out)["refus"])
+        self.assertEqual(lire_json(self.etat, "ascii")["run_seq"], 1)                  # refusée : l'état n'a pas bougé
+        code, out = self.lancer("decision", *self.communs(), "--type", "VERSEMENT", "--date", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(code, 1)                                                      # montant manquant
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _ = self.lancer("decision", *self.communs(), "--type", "INCONNUE", "--date", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(code, 2)                                                      # argparse refuse un type hors liste
+
+    def test_sous_python_isole_chaine_complete(self):
+        def py(*argv):
+            return subprocess.run([sys.executable, "-I", CHEMIN_MODULE, *argv], cwd=self.d, capture_output=True, text=True, timeout=180)
+        communs = ["--params", self.params, "--empreinte-params", self.h_params, "--empreinte-coeur", self.h_coeur]
+        r = py("etat-initial", *communs, "--seance", "2026-12-04", "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = py("enregistrer-proposition", *communs, "--etat", self.etat, "--collecte", self.collecte, "--proposition", self.prop,
+               "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = py("evaluer", *communs, "--etat", self.etat, "--collecte", self.collecte_du(JOURS[0], tenus=("A",)), "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["positions"], 1)
+        r = py("evaluer", *communs, "--etat", self.etat, "--collecte", self.collecte_du(JOURS[1]), "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        r = py("decision", *communs, "--etat", self.etat, "--type", "VERSEMENT", "--date", "2026-12-08", "--montant", "100", "--sortie", self.sortie)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "__pycache__")))
+        self.assertTrue(lire(self.etat, "ascii").isascii())
+
+
+class TestComplementsPhase2(unittest.TestCase):
+    """Chemins de garde que le déroulé nominal n'atteint pas : refus d'état, rapports d'exception, données d'indice douteuses."""
+
+    def refuse_etat(self, attendu, etat=None, **modifs):
+        r = po.verifier_etat(reseller(etat or etat_neuf(), **modifs))
+        self.assertFalse(r["ok"], modifs)
+        self.assertTrue(any(attendu in x for x in r["erreurs"]), (attendu, r["erreurs"]))
+
+    def test_etat_refuse_champ_par_champ(self):
+        self.refuse_etat("capital : objet attendu", capital=5)
+        self.refuse_etat("journal : liste attendue", journal=123)
+        self.refuse_etat("capital.cash : nombre attendu", capital__cash="beaucoup")
+        self.refuse_etat("capital.hwm : nombre attendu", capital__hwm=None)
+        self.refuse_etat("levier non autorisé", capital__cash=-5.0)
+        self.refuse_etat("suspensions.discretionnaire : champs", suspensions__discretionnaire={"active": False})
+        self.refuse_etat("arret : champs", arret={"actif": False, "motifs": [], "depuis": None})
+        self.refuse_etat("arret : champs", arret__base=None)
+        self.refuse_etat("compteurs : champs manquants", compteurs={"n": 0})
+        self.refuse_etat("disjoncteur.niveau inconnu", disjoncteur={"niveau": "SURCHAUFFE"})
+        self.refuse_etat("stats : champs", stats={"dd_max": 0.0})
+        self.refuse_etat("suivi : champs", suivi={"revue_12m_k": 0})
+        self.refuse_etat("suivi : champs", suivi={"revue_12m_k": 0, "revues_12m": "aucune"})
+        self.refuse_etat("historique : points", historique=[{"d": "2026-12-04"}])
+        self.refuse_etat("journal : ", journal=[{}] * (po.JOURNAL_MAX + 1))
+        self.refuse_etat("proposition PA-A : champs manquants", propositions={"PA-A": {"id": "PA-A"}})
+
+    def test_position_refusee_champ_par_champ(self):
+        bonne = position("A", entree=100.0, stop=95.0)
+        self.assertTrue(po.verifier_etat(reseller(etat_neuf(), positions={"PO-A": bonne}))["ok"])
+        self.refuse_etat("position PO-A : champs manquants", positions={"PO-A": {"id": "PO-A"}})
+        self.refuse_etat("identifiant incohérent", positions={"PO-A": {**bonne, "id": "PO-X"}})
+        for mauvaises in (0, -1, 1.5, True, "3"):
+            self.refuse_etat("unités entières ≥ 1", positions={"PO-A": {**bonne, "unites": mauvaises}})
+        self.refuse_etat("jambe inconnue", positions={"PO-A": {**bonne, "jambe": "speculative"}})
+        for mauvais in (0, -2.0, None, "x"):
+            self.refuse_etat("stop absent", positions={"PO-A": {**bonne, "stop": mauvais}})
+        self.refuse_etat("stop abaissé sous le stop initial", positions={"PO-A": {**bonne, "stop": 90.0}})
+
+    def test_parametres_refuses_champ_par_champ(self):
+        cas = [({"schema": "autre"}, "schema"), ({"mode": "demain"}, "mode"), ({"univers": {**UNIVERS, "A": 5}}, "univers.A : objet attendu"),
+               ({"risque": {"max_lignes": 2.5}}, "entier"), ({"signal": {"vix_max": 100}}, "signal.vix_max"),
+               ({"signal": {"vix_max": 5}}, "signal.vix_max"), ({"capital_initial_eur": 0}, "capital_initial_eur"),
+               ({"capital_initial_eur": True}, "capital_initial_eur")]
+        for modif, attendu in cas:
+            erreurs = po.valider_params(po.charger_params({**PRIVES, **modif}))
+            self.assertTrue(any(attendu in e for e in erreurs), (modif, erreurs))
+        self.assertEqual(po.valider_params(po.charger_params({**PRIVES, "signal": {"vix_max": 30}})), [])
+
+    def test_utilitaires(self):
+        self.assertEqual(po._date(dt.datetime(2026, 12, 4, 17, 30)), FIN)
+        self.assertEqual(po._date("2026-12-04T17:00:00Z"), FIN)
+        self.assertIsNone(po._flottant(True))
+        self.assertIsNone(po._flottant("x"))
+        self.assertEqual(po._flottant("2.5"), 2.5)
+
+    def test_coeur_charge_a_la_demande_et_echec_sans_pollution(self):
+        self.addCleanup(po.charger_coeur, CHEMIN_COEUR)
+        po._COEUR = None
+        self.assertEqual(po.coeur().VERSION, C.VERSION)                                  # chargé à côté du module
+        with tempfile.TemporaryDirectory() as d:
+            casse = os.path.join(d, "coeur.py")
+            with open(casse, "w", encoding="utf-8") as f:
+                f.write("raise RuntimeError('cœur cassé')\n")
+            avant = sys.modules.pop("moteur_v3_coeur", None)
+            self.addCleanup(lambda: sys.modules.__setitem__("moteur_v3_coeur", avant) if avant is not None else None)
+            with self.assertRaises(po.ErreurCoeur):
+                po.charger_coeur(casse)
+            self.assertNotIn("moteur_v3_coeur", sys.modules)                             # rien de chargé à moitié
+            self.assertEqual(po.coeur().VERSION, C.VERSION)                              # le cœur sain est resté en place
+
+    def test_tp1_d_une_position_a_une_seule_unite(self):
+        pos = position("Z", unites=1, tp1_unites=0, sessions=0)
+        pos, ev, sorties = po.evaluer_barre(pos, barre("2026-12-07", 100, 112, 99, 111), 2.0, po.DEFAUTS_POCHE["sortie"])
+        self.assertEqual(sorties, [])                                                  # rien à vendre : l'unique titre reste porté par le stop
+        self.assertEqual((pos["tp1_pris"], pos["unites"]), (True, 1))
+        self.assertIn("TP1_ATTEINT", [e["type"] for e in ev])
+        self.assertGreaterEqual(pos["stop"], 100.0)
+
+    def test_indice_a_donnee_douteuse_ni_point_ni_blocage(self):
+        series = scenario(LIGNES_CYCLE, n_indice=10)
+        idx = copy.deepcopy(series["IDX"])
+        del idx["barres"][-5]                                                          # un trou récent dans l'indice
+        series["IDX"] = idx
+        res = po.evaluer(PARAMS, po.etat_vide(PARAMS, seance=FIN), collecte_a(JOURS[9], series))
+        self.assertEqual(res["mode"]["mode"], "RATTRAPAGE")                            # l'indice ne bloque pas la gestion des positions
+        self.assertEqual((res["etat"]["historique"], res["indicateurs"]["performance"]["disponible"]), ([], False))
+        self.assertEqual(res["scan"]["verdicts"]["A"]["verdict"], "NO_TRADE")
+        self.assertIn("INDICE_ILLISIBLE", res["scan"]["verdicts"]["A"]["motifs"])
+
+    def test_point_historique_idempotent(self):
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        series = po.series_depuis_collecte(COLLECTE, PARAMS)
+        self.assertTrue(po._point_historique(etat, PARAMS, series, FIN, force=True))
+        self.assertFalse(po._point_historique(etat, PARAMS, series, FIN, force=True))           # même séance : pas de doublon
+        self.assertFalse(po._point_historique(etat, PARAMS, series, FIN - dt.timedelta(days=7), force=True))
+        self.assertFalse(po._point_historique(etat, PARAMS, series, FIN - dt.timedelta(days=1)))   # jeudi : pas une fin de semaine
+        self.assertEqual([x["d"] for x in etat["historique"]], ["2026-12-04"])
+        self.assertTrue(po._fin_de_semaine(FIN))
+        self.assertFalse(po._fin_de_semaine(dt.date(2026, 12, 3)))
+        self.assertTrue(po._fin_de_semaine(dt.date(2026, 12, 24)))                                 # veille de Noël férié... puis le 28 : semaine suivante
+        self.assertIsNone(po._indice_a(series, PARAMS, None))
+
+    def test_proposition_deja_gelee_n_est_jamais_executee(self):
+        """Le gel s'impose avant l'ouverture : un ordre arrivé à échéance n'est pas simulé comme rempli."""
+        etat = reseller(etat_a_fin(PROP_A), disjoncteur={"niveau": "GEL", "depuis": "2026-12-04"})
+        res = po.evaluer(PARAMS, etat, collecte_a(JOURS[0], scenario(LIGNES_CYCLE), tenus=("A",)))
+        self.assertEqual(types(res), ["ENTREE_ANNULEE"])
+        self.assertEqual(res["evenements"][0]["detail"], "ANNULEE_FREIN_GEL_POCHE")
+        self.assertEqual((res["etat"]["positions"], res["etat"]["propositions"], res["etat"]["capital"]["cash"]), ({}, {}, 10000.0))
+
+    def test_chaque_motif_d_annulation_a_son_libelle(self):
+        """Tout motif que le code peut produire a un texte français : le rapport n'affiche jamais un code brut."""
+        produits = {"ANNULEE_EXPIREE", "ANNULEE_ECART", "ANNULEE_SOUS_STOP", "ANNULEE_FINANCEMENT"}
+        produits |= {"ANNULEE_FREIN_" + r for r in ("ARRET_POCHE", "GEL_POCHE", "JAMBE_SUSPENDUE", "RISQUE_DIVISE")}
+        self.assertEqual(produits, set(po.LIBELLES_MOTIFS))
+        for code in produits:
+            self.assertNotEqual(po._motif(code), code)
+            self.assertNotIn("ANNULEE", po._motif(code))
+
+    def test_incoherence_avec_les_parametres_refusee_partout(self):
+        autre = {**PARAMS, "capital_initial_eur": 20000}
+        with self.assertRaises(po.ErreurEtat):
+            po.enregistrer(autre, po.etat_vide(PARAMS, seance=FIN), COLLECTE, proposition())
+        with self.assertRaises(po.ErreurEtat):
+            po.decider(autre, po.etat_vide(PARAMS), {"type": "VERSEMENT", "date": "2026-12-04", "montant": 1})
+
+    def test_rapports_d_exception(self):
+        res = po.evaluer(PARAMS, po.etat_vide(PARAMS, seance=dt.date(2026, 9, 1)), COLLECTE)
+        r = po.rapport(PARAMS, res)
+        for attendu in ("mode BLOQUE_RATTRAPAGE", "**Séance non traitée", "Vérifier positions et stops chez le courtier"):
+            self.assertIn(attendu, r)
+        etat = po.etat_vide(PARAMS, seance=FIN)
+        etat["compteurs"]["par_jambe"]["discretionnaire"]["somme_r"] = -5.2
+        po.maj_garde_fous(etat, PARAMS, FIN.isoformat())                                # arme la suspension comme le ferait une séance
+        etat = avec_positions(etat, position("A", theme="industrie", ordre_sortie={"raison": "SORTIE_TEMPS", "depuis": "2026-12-04"}))
+        res = po.evaluer(PARAMS, etat, COLLECTE)                                       # séance déjà traitée : contrôle
+        self.assertEqual(res["mode"]["mode"], "CONTROLE")
+        r = po.rapport(PARAMS, res)
+        self.assertIn("**Jambe discrétionnaire suspendue**", r)
+        self.assertIn("vendre tout à l'ouverture** (SORTIE_TEMPS)", r)
+        self.assertIn("Contrôle : ", r)
+
+    def test_texte_generique_des_evenements_non_notifies(self):
+        for type_, libelle in (("STOP_TOUCHE", "stop touché"), ("TP1_ATTEINT", "objectif")):
+            ev = po._evenement("2026-12-07", type_, "A", "en séance", {}, "2026-12-07T17:00:00+00:00")
+            push, message = po._texte_notification(ev)
+            self.assertTrue(push.startswith("PO : "), push)
+            self.assertIn("en séance", message)
+            self.assertFalse(ev["notifier"])
+
+    def test_commande_selftest_en_processus(self):
+        sortie = io.StringIO()
+        with contextlib.redirect_stdout(sortie):
+            code = po.main(["selftest"])
+        self.addCleanup(po.charger_coeur, CHEMIN_COEUR)
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(sortie.getvalue())["ok"])
 
 
 if __name__ == "__main__":

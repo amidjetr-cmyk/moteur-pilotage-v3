@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-poche_offensive.py — brique de calcul déterministe de la « poche offensive » (Phase 1).
+poche_offensive.py — calcul déterministe de la « poche offensive » (Phase 1 : brique de calcul ; Phase 2 : exécution
+quotidienne, journal, indicateurs et rapport).
 
 Satellite long seul, sans levier, décisions sur clôtures quotidiennes. Ce fichier ne passe aucun ordre.
 
@@ -15,34 +16,47 @@ Principes (hérités de moteur_v3.py)
   n'ajoute pas le dossier du script à sys.path, un `import moteur_v3` y échouerait. Calendriers, empreintes
   et recoupement des clôtures sont réutilisés, pas copiés.
 
-Périmètre de la Phase 1
+Périmètre (Phases 1 et 2)
 - Instruments en EUR, calendrier Euronext (XPAR) seulement : pas de change, pas d'autre place.
 - Pas de renfort sur une position ouverte, pas de vente à découvert, pas de dérivés.
-- L'orchestration quotidienne (état, journal, rapports) est la Phase 2 ; ici : fonctions pures, validateur,
-  schéma d'état scellé, commandes scan et valider-proposition.
+- Mode « papier » seulement : les exécutions sont simulées (ouverture de séance, coûts inclus). Le mode « reel »
+  exige la confirmation des exécutions par l'utilisateur (Phase 5) et est refusé par evaluer.
+- Cours en prix, dividendes exclus (positions comme indice de référence : la comparaison reste cohérente).
+
+Exécution quotidienne (evaluer)
+- Une exécution fait avancer l'état séance par séance, comme le ferait un run par jour : un rattrapage de
+  plusieurs séances donne exactement l'état des runs quotidiens manqués.
+- Aucune transition d'état si une donnée d'une ligne détenue ou à exécuter est douteuse (barre absente, anomalie
+  bloquante, clôture non recoupée par deux sources) : la séance n'est pas marquée traitée, une alerte est émise.
+- Une séance déjà traitée n'est jamais rejouée (mode CONTROLE : rapport sans écriture d'état).
 
 Commandes
-  selftest              vecteurs de contrôle internes
-  version               version et empreintes (ce fichier, cœur)
-  empreinte-params      contrôle de l'empreinte du bloc de paramètres
-  etat-initial          état scellé d'une poche vide
-  verifier-etat         contrôle d'intégrité d'un état
-  scan                  verdict de l'univers (cascade déterministe), sans appel à l'agent
-  valider-proposition   validation d'une proposition de trade : rejets codés, ou taille et plan de sortie
+  selftest                  vecteurs de contrôle internes
+  version                   version et empreintes (ce fichier, cœur)
+  empreinte-params          contrôle de l'empreinte du bloc de paramètres
+  etat-initial              état scellé d'une poche vide (--seance : démarrage à la clôture de cette séance)
+  verifier-etat             contrôle d'intégrité d'un état
+  scan                      verdict de l'univers (cascade déterministe), sans appel à l'agent
+  valider-proposition       validation d'une proposition de trade : rejets codés, ou taille et plan de sortie
+  enregistrer-proposition   valide, puis retient la proposition dans l'état (exécution simulée à l'ouverture suivante)
+  evaluer                   exécution quotidienne : séances à traiter, évènements, indicateurs, ordres, rapport
+  decision                  décision humaine datée : versement, retrait, levée de frein, violation, abandon, sortie
 
-Codes de sortie : 0 succès ; 1 refus métier (proposition rejetée, état invalide, selftest en échec) ;
-2 paramètres refusés (empreinte ou garde-fous) ; 3 empreinte du cœur refusée ; 4 état refusé ;
-5 entrée illisible (JSON, fichier absent, horodatage manquant).
+Codes de sortie : 0 succès ; 1 refus métier (proposition rejetée, décision refusée, état invalide, selftest en
+échec) ; 2 paramètres refusés (empreinte, garde-fous, mode non géré) ; 3 empreinte du cœur refusée ; 4 état refusé ;
+5 entrée illisible (JSON, fichier absent, horodatage manquant) ; 6 données bloquantes : séance non traitée,
+état inchangé (hors alerte), rapport produit.
 
-Bibliothèque (utilisée par l'orchestration de la Phase 2) : séries et indicateurs, verdict_setup, taille_position,
-plan_sortie, evaluer_barre, état scellé (etat_vide, verifier_etat, sceller), cycle de vie d'une position
-(enregistrer_proposition, ouvrir_position, appliquer_barre), freins (maj_garde_fous, lever_gel, lever_suspension,
-lever_arret, enregistrer_violation), kpi. Toute fonction qui modifie l'état le fait en place : appeler sceller()
-avant de l'écrire.
+Bibliothèque : séries et indicateurs, verdict_setup, taille_position, plan_sortie, evaluer_barre, état scellé
+(etat_vide, verifier_etat, sceller), cycle de vie d'une position (enregistrer_proposition, ouvrir_position,
+appliquer_barre), freins (maj_garde_fous, lever_gel, lever_suspension, lever_arret, enregistrer_violation), kpi,
+et l'orchestration (determiner_mode, controler_donnees, rejouer_seance, evaluer, rapport). Toute fonction qui
+modifie l'état le fait en place : appeler sceller() avant de l'écrire (evaluer travaille sur une copie).
 """
 from __future__ import annotations
 
 import argparse
+import bisect
 import copy
 import datetime as dt
 import hashlib
@@ -54,11 +68,13 @@ import types
 
 sys.dont_write_bytecode = True
 
-VERSION = "0.1.0-phase1"
+VERSION = "0.2.0-phase2"
 SCHEMA_PARAMS = "params-poche-offensive"
 SCHEMA_ETAT = "etat-poche-offensive"
-VERSION_SCHEMA_ETAT = "0.1.0"
+VERSION_SCHEMA_ETAT = "0.2.0"          # majeure.mineure doivent coïncider : un état d'une autre version est refusé
 JOURNAL_MAX = 60
+HISTORIQUE_MAX = 160                   # points hebdomadaires de valorisation (≈ 3 ans)
+LIMITE_RATTRAPAGE = 20                 # séances rejouables en une exécution ; au-delà, revue manuelle
 UNIVERS_MAX = 30
 MARCHES_SUPPORTES = ("XPAR",)
 SECTIONS = ("risque", "disjoncteurs", "signal", "stop", "sortie", "frais")
@@ -267,6 +283,9 @@ def valider_params(p: dict) -> list:
     if p.get("mode") not in ("papier", "reel"):
         err.append("mode : « papier » ou « reel »")
     num("capital_initial_eur", p.get("capital_initial_eur"), 0, 1e9, lo_exclu=True)
+    # La comparaison à l'indice (critère d'arrêt « revue si sous l'indice après 12 mois ») exige un indice nommé.
+    if not isinstance(p.get("indice_reference"), str) or not p["indice_reference"].strip():
+        err.append("indice_reference : clé de la série de l'indice de référence requise")
     univers = p.get("univers")
     if not isinstance(univers, dict) or not univers:
         err.append("univers : au moins une valeur")
@@ -428,6 +447,17 @@ def normaliser_serie(brut, cle="", saut_suspect=0.35, sauts_valides=(), fenetre=
     n = len(S["c"])
     for i, code, detail in contenu:
         anom(code, detail, bloquant=i >= n - fenetre)
+    # Une séance sans barre fausse les fenêtres des indicateurs et le rejeu des positions : bloquant sur la fenêtre récente.
+    if controle_seance and n:
+        seuil = S["d"][max(0, n - fenetre)]
+        presentes, d, manque = set(S["d"]), S["d"][0], []
+        while d <= S["d"][-1]:
+            if d not in presentes and coeur().est_seance(d, S["marche"]):
+                manque.append(d)
+            d += UN_JOUR
+        if manque:
+            anom("BARRE_MANQUANTE", f"{len(manque)} séance(s) sans barre : " + ", ".join(x.isoformat() for x in manque[:5])
+                 + (", …" if len(manque) > 5 else ""), bloquant=any(x >= seuil for x in manque))
     return S
 
 
@@ -766,7 +796,8 @@ def evaluer_barre(pos: dict, barre: dict, atr_, ps: dict):
     pos["dernier_cours"] = cc
     nouveau = maj_stop_cliquet(pos["stop"], pos["entree"], pos["tp1_pris"], cc, atr_, ps)
     if nouveau > pos["stop"] + 1e-12:
-        ev.append({"type": "STOP_RELEVE", "detail": f"{_arrondi(pos['stop'])} → {_arrondi(nouveau)}"})
+        ev.append({"type": "STOP_RELEVE", "detail": f"{_arrondi(pos['stop'])} → {_arrondi(nouveau)}",
+                   "ancien": pos["stop"], "nouveau": _arrondi(nouveau)})
         pos["stop"] = _arrondi(nouveau)
     if (not pos["tp1_pris"] and pos["sessions"] >= ps["time_stop_seances"]
             and (cc - pos["entree"]) < ps["time_stop_r_min"] * pos["R_unitaire"]):
@@ -786,8 +817,11 @@ def planifier_sortie(pos: dict, raison: str, date) -> dict:
 # 6. État : schéma, intégrité, valorisation, journal compact
 # ════════════════════════════════════════════════════════════════════════════
 
+CHAMPS_COMPTEURS = ("n", "gagnants", "perdants", "somme_r", "somme_r2", "gains_r", "pertes_r")
+
+
 def _compteurs_vides() -> dict:
-    base = {"n": 0, "gagnants": 0, "perdants": 0, "somme_r": 0.0, "gains_r": 0.0, "pertes_r": 0.0}
+    base = {"n": 0, "gagnants": 0, "perdants": 0, "somme_r": 0.0, "somme_r2": 0.0, "gains_r": 0.0, "pertes_r": 0.0}
     return {**base, "par_jambe": {j: dict(base) for j in JAMBES}}
 
 
@@ -797,16 +831,19 @@ def sceller(etat: dict) -> dict:
     return etat
 
 
-def etat_vide(p: dict) -> dict:
+def etat_vide(p: dict, seance=None) -> dict:
+    """État d'une poche neuve. `seance` : le démarrage est la clôture de cette séance ; la première exécution
+    rejoue les séances suivantes. Sans elle, la première exécution ne traite que sa séance cible."""
     cap = float(p["capital_initial_eur"])
     e = {"schema": SCHEMA_ETAT, "version_schema": VERSION_SCHEMA_ETAT, "run_seq": 0,
-         "derniere_seance": None, "mode": p["mode"],
+         "derniere_seance": _iso(_date(seance)) if seance else None, "mode": p["mode"],
          "capital": {"initial": cap, "verse_total": 0.0, "cash": cap, "hwm": cap, "hwm_date": None},
          "positions": {}, "propositions": {}, "journal": [], "compteurs": _compteurs_vides(),
          "disjoncteur": {"niveau": "NORMAL", "depuis": None},
          "suspensions": {"discretionnaire": {"active": False, "depuis": None, "r_ref": 0.0}},
          "arret": {"actif": False, "motifs": [], "depuis": None, "base": {"n": 0, "somme_r": 0.0, "date": None}},
-         "violations": [], "revues": []}
+         "violations": [], "revues": [], "evenements": [], "journal_runs": [], "historique": [],
+         "stats": {"dd_max": 0.0, "dd_max_date": None}, "suivi": {"revue_12m_k": 0, "revues_12m": []}}
     return sceller(e)
 
 
@@ -814,7 +851,7 @@ POS_CHAMPS = ("id", "cle", "jambe", "theme", "date_entree", "entree", "unites", 
               "R_unitaire", "tp1_prix", "tp1_unites", "tp1_pris", "sessions", "dernier_cours", "ordre_sortie",
               "couts_entree", "produit_brut", "couts_sortie", "derniere_raison")
 PROP_CHAMPS = ("id", "cle", "jambe", "theme", "date_decision", "date_entree_prevue", "expire_le", "entree_ref",
-               "stop", "unites", "limite_achat", "risque_eur")
+               "stop", "unites", "limite_achat", "risque_eur", "niveau")
 
 
 def verifier_etat(etat) -> dict:
@@ -824,14 +861,14 @@ def verifier_etat(etat) -> dict:
     erreurs = []
     if etat.get("schema") != SCHEMA_ETAT:
         erreurs.append(f"schema : {SCHEMA_ETAT!r} attendu")
-    if str(etat.get("version_schema", "")).split(".")[0] != VERSION_SCHEMA_ETAT.split(".")[0]:
-        erreurs.append(f"version_schema incompatible : {etat.get('version_schema')!r}")
+    if str(etat.get("version_schema", "")).split(".")[:2] != VERSION_SCHEMA_ETAT.split(".")[:2]:
+        erreurs.append(f"version_schema incompatible : {etat.get('version_schema')!r} (attendu {VERSION_SCHEMA_ETAT})")
     if etat.get("empreinte") != coeur().empreinte(etat):
         erreurs.append("empreinte différente du contenu (état modifié ou mal recopié)")
-    for k in ("capital", "positions", "propositions", "compteurs", "disjoncteur", "suspensions", "arret"):
+    for k in ("capital", "positions", "propositions", "compteurs", "disjoncteur", "suspensions", "arret", "stats", "suivi"):
         if not isinstance(etat.get(k), dict):
             erreurs.append(f"{k} : objet attendu")
-    for k in ("journal", "violations", "revues"):
+    for k in ("journal", "violations", "revues", "evenements", "journal_runs", "historique"):
         if not isinstance(etat.get(k), list):
             erreurs.append(f"{k} : liste attendue")
     if erreurs:
@@ -850,12 +887,19 @@ def verifier_etat(etat) -> dict:
             or any(k not in ar["base"] for k in ("n", "somme_r", "date")):
         erreurs.append("arret : champs actif, motifs, depuis, base{n, somme_r, date} attendus")
     c = etat["compteurs"]
-    champs_c = ("n", "gagnants", "perdants", "somme_r", "gains_r", "pertes_r")
-    if any(k not in c for k in champs_c) or not isinstance(c.get("par_jambe"), dict) \
-            or any(not isinstance(c["par_jambe"].get(j), dict) or any(k not in c["par_jambe"][j] for k in champs_c) for j in JAMBES):
+    if any(k not in c for k in CHAMPS_COMPTEURS) or not isinstance(c.get("par_jambe"), dict) \
+            or any(not isinstance(c["par_jambe"].get(j), dict) or any(k not in c["par_jambe"][j] for k in CHAMPS_COMPTEURS) for j in JAMBES):
         erreurs.append("compteurs : champs manquants")
     if etat["disjoncteur"].get("niveau") not in NIVEAUX:
         erreurs.append("disjoncteur.niveau inconnu")
+    if any(k not in etat["stats"] for k in ("dd_max", "dd_max_date")):
+        erreurs.append("stats : champs dd_max, dd_max_date attendus")
+    if "revue_12m_k" not in etat["suivi"] or not isinstance(etat["suivi"].get("revues_12m"), list):
+        erreurs.append("suivi : champs revue_12m_k, revues_12m attendus")
+    if len(etat["historique"]) > HISTORIQUE_MAX:
+        erreurs.append(f"historique : {HISTORIQUE_MAX} points au plus")
+    if any(not isinstance(x, dict) or any(k not in x for k in ("d", "eq", "verse", "idx")) for x in etat["historique"]):
+        erreurs.append("historique : points {d, eq, verse, idx} attendus")
     if erreurs:
         return {"ok": False, "erreurs": erreurs}
     for pid, pos in sorted(etat["positions"].items()):
@@ -893,16 +937,30 @@ def risque_ouvert(etat: dict, jambe=None) -> float:
 
 
 def kpi(compteurs: dict) -> dict:
-    """Indicateurs en R (multiples du risque initial). Le taux de réussite n'a de sens qu'avec le payoff."""
+    """Indicateurs en R (multiples du risque initial). Le taux de réussite n'a de sens qu'avec le payoff.
+
+    `erreur_type_r` est l'erreur-type de l'espérance (écart-type empirique ÷ √n) : avec un écart-type voisin de
+    1,5 R, elle vaut ≈ 0,27 R à 30 trades et ≈ 0,15 R à 100. Tant que |espérance| < 2 erreurs-types, le signe de
+    l'espérance n'est pas établi (`significatif` faux). `trades_pour_erreur_0_1` : taille d'échantillon à
+    atteindre, à dispersion constante, pour que l'erreur-type tombe à 0,1 R."""
     n = compteurs["n"]
     gm = compteurs["gains_r"] / compteurs["gagnants"] if compteurs["gagnants"] else None
     pm = compteurs["pertes_r"] / compteurs["perdants"] if compteurs["perdants"] else None
+    esp = compteurs["somme_r"] / n if n else None
+    sigma = se = t = None
+    if n >= 2:
+        var = (compteurs["somme_r2"] - n * esp * esp) / (n - 1)
+        sigma = math.sqrt(max(0.0, var))
+        se = sigma / math.sqrt(n)
+        t = esp / se if se > 1e-12 else None
     return {"n": n, "taux_reussite": _arrondi(compteurs["gagnants"] / n, 4) if n else None,
             "gain_moyen_r": _arrondi(gm, 4), "perte_moyenne_r": _arrondi(pm, 4),
             "payoff": _arrondi(gm / pm, 4) if gm is not None and pm else None,
             "profit_factor": _arrondi(compteurs["gains_r"] / compteurs["pertes_r"], 4) if compteurs["pertes_r"] else None,
-            "esperance_r": _arrondi(compteurs["somme_r"] / n, 4) if n else None,
-            "total_r": _arrondi(compteurs["somme_r"], 4)}
+            "esperance_r": _arrondi(esp, 4), "total_r": _arrondi(compteurs["somme_r"], 4),
+            "ecart_type_r": _arrondi(sigma, 4), "erreur_type_r": _arrondi(se, 4), "t": _arrondi(t, 2),
+            "significatif": bool(t is not None and abs(t) >= 2),
+            "trades_pour_erreur_0_1": math.ceil(round((sigma / 0.1) ** 2, 9)) if sigma else None}
 
 
 def propositions_en_attente(etat: dict, seance) -> list:
@@ -925,6 +983,9 @@ def enregistrer_proposition(etat: dict, val: dict, p: dict) -> dict:
            "expire_le": expire.isoformat(), "entree_ref": val["ordres_a_passer"][0]["reference"],
            "stop": val["plan_sortie"]["stop_initial"], "unites": val["taille"]["unites"],
            "limite_achat": val["limite_achat"], "risque_eur": val["taille"]["risque_eur"]}
+    # Niveau du disjoncteur à l'enregistrement : une proposition dimensionnée en régime normal n'est pas exécutée
+    # si la poche passe en risque divisé avant son exécution (evaluer l'annule).
+    rec["niveau"] = niveau_disjoncteur(etat["disjoncteur"]["niveau"], drawdown_poche(etat), p)
     etat["propositions"][rec["id"]] = rec
     return rec
 
@@ -1006,6 +1067,7 @@ def cloturer_si_solde(etat: dict, pos_id: str, date):
     for cible in (etat["compteurs"], etat["compteurs"]["par_jambe"][pos["jambe"]]):
         cible["n"] += 1
         cible["somme_r"] = _arrondi(cible["somme_r"] + rec["R_net"], 6)
+        cible["somme_r2"] = _arrondi(cible["somme_r2"] + rec["R_net"] ** 2, 6)
         if rec["R_net"] > 0:
             cible["gagnants"] += 1
             cible["gains_r"] = _arrondi(cible["gains_r"] + rec["R_net"], 6)
@@ -1107,6 +1169,15 @@ def lever_arret(etat: dict, date, motif: str) -> None:
                      "base": {"n": c["n"], "somme_r": c["somme_r"], "date": _iso(_date(date))}}
 
 
+def violations_du_mois(etat: dict, date) -> list:
+    """Violations du mois civil de `date`, postérieures à la dernière levée d'arrêt."""
+    jour = _date(date)
+    base = etat["arret"]["base"]
+    depuis = _date(base["date"]) if base["date"] else None
+    return [v for v in etat["violations"]
+            if _date(v["date"]).strftime("%Y-%m") == jour.strftime("%Y-%m") and (depuis is None or _date(v["date"]) > depuis)]
+
+
 def arret_poche(etat: dict, p: dict, date) -> dict:
     """Critères d'arrêt écrits à l'avance : espérance nette < 0 après arret_min_trades trades clos,
     ou arret_violations_mois violations de contraintes dans le mois civil (depuis la dernière levée)."""
@@ -1115,10 +1186,7 @@ def arret_poche(etat: dict, p: dict, date) -> dict:
     n, somme = c["n"] - base["n"], c["somme_r"] - base["somme_r"]
     if n >= d["arret_min_trades"] and somme / n < 0:
         motifs.append(f"espérance nette {somme / n:+.3f} R < 0 après {n} trades")
-    jour = _date(date)
-    depuis = _date(base["date"]) if base["date"] else None
-    ce_mois = [v for v in etat["violations"]
-               if _date(v["date"]).strftime("%Y-%m") == jour.strftime("%Y-%m") and (depuis is None or _date(v["date"]) > depuis)]
+    ce_mois = violations_du_mois(etat, date)
     if len(ce_mois) >= d["arret_violations_mois"]:
         motifs.append(f"{len(ce_mois)} violations de contraintes ce mois-ci")
     return {"arret": bool(motifs), "motifs": motifs}
@@ -1131,6 +1199,9 @@ def maj_garde_fous(etat: dict, p: dict, date) -> dict:
     if eq > etat["capital"]["hwm"]:
         etat["capital"]["hwm"], etat["capital"]["hwm_date"] = _arrondi(eq), jour
     dd = drawdown_poche(etat)
+    st = etat.setdefault("stats", {"dd_max": 0.0, "dd_max_date": None})
+    if dd > st["dd_max"]:
+        st["dd_max"], st["dd_max_date"] = _arrondi(dd), jour
     niveau = niveau_disjoncteur(etat["disjoncteur"]["niveau"], dd, p)
     if niveau != etat["disjoncteur"]["niveau"]:
         etat["disjoncteur"] = {"niveau": niveau, "depuis": jour}
@@ -1218,6 +1289,23 @@ def _schema_proposition(prop):
     return pr, rejets
 
 
+def controle_cloture(ctx: dict, cle: str, seance: dt.date, u: dict, cloture_serie) -> tuple:
+    """Règle unique : la clôture d'une ligne doit être recoupée par au moins deux sources (davantage si l'univers
+    l'exige), puis concorder avec celle de la série (`cloture_serie`, None si la série n'a pas la barre).
+    Renvoie (code, détail) ; code None si tout est en ordre. Appliquée à l'identique par le validateur de
+    propositions et par le contrôle quotidien des données."""
+    c, nature = coeur(), u["type"]
+    exig = {"sources_min": 2, **(u.get("exigences_cloture") or {})}
+    q = c.valider_observations(ctx["observations"], cle, seance, nature, None, 0, exig)
+    if not c.qualite_suffit_pour_transition(q):
+        return "CLOTURE_NON_RECOUPEE", f"qualité {q['qualite']}" + (f" ; {q['recoupement_insuffisant']}" if q.get("recoupement_insuffisant") else "")
+    if cloture_serie is not None:
+        ecart = abs(cloture_serie / q["valeur"] - 1)
+        if ecart > exig.get("tolerance", c.TOLERANCE.get(nature, 0.003)) + 1e-12:
+            return "DIVERGENCE_SERIE", f"clôture de la série {cloture_serie} contre {q['valeur']} recoupée ({ecart:.2%})"
+    return None, ""
+
+
 def valider_proposition(prop, etat: dict, ctx: dict, p: dict, series: dict) -> dict:
     """Validation par le code. Renvoie `valide`, les `rejets` (codes), les `avertissements` et, si valide,
     la taille, le plan de sortie et les ordres à passer par l'utilisateur. Aucun ordre n'est passé."""
@@ -1259,6 +1347,10 @@ def valider_proposition(prop, etat: dict, ctx: dict, p: dict, series: dict) -> d
                                                       "entree": pr["entree"], "stop": pr["stop"]}).encode("utf-8")).hexdigest()[:8]
     if "date" in pr and pr["date"] != seance:
         rej("DATE_PERIMEE", f"séance de décision {seance.isoformat()}, proposition datée {pr['date'].isoformat()}")
+    # Les limites (lignes, budget, taille) se calculent sur un état à jour : evaluer d'abord, proposer ensuite.
+    if etat.get("derniere_seance") and _date(etat["derniere_seance"]) != seance:
+        rej("ETAT_NON_A_JOUR", f"état arrêté à la séance du {etat['derniere_seance']}, décision sur celle du "
+                               f"{seance.isoformat()} : exécuter evaluer sur cette séance d'abord")
 
     # Garde-fous de la poche
     eq = equity(etat)
@@ -1296,16 +1388,9 @@ def valider_proposition(prop, etat: dict, ctx: dict, p: dict, series: dict) -> d
             avt("SIGNAL_HORS_FILTRES", "jambe discrétionnaire hors filtres : " + ", ".join(hors))
 
     # Clôture recoupée (deux sources) et cohérente avec la série
-    nature = u["type"]
-    exig = {"sources_min": 2, **(u.get("exigences_cloture") or {})}
-    q = c.valider_observations(ctx["observations"], cle, seance, nature, None, 0, exig)
-    if not c.qualite_suffit_pour_transition(q):
-        rej("CLOTURE_NON_RECOUPEE", f"qualité {q['qualite']}" + (f" ; {q['recoupement_insuffisant']}" if q.get("recoupement_insuffisant") else ""))
-    else:
-        ecart = abs(S["c"][-1] / q["valeur"] - 1)
-        tol = exig.get("tolerance", c.TOLERANCE.get(nature, 0.003))
-        if ecart > tol + 1e-12:
-            rej("DIVERGENCE_SERIE", f"clôture de la série {S['c'][-1]} contre {q['valeur']} recoupée ({ecart:.2%})")
+    code_cloture, detail_cloture = controle_cloture(ctx, cle, seance, u, S["c"][-1])
+    if code_cloture:
+        rej(code_cloture, detail_cloture)
 
     # Stop : jamais rapproché pour grossir la taille
     sp, sg = p["stop"], p["signal"]
@@ -1386,7 +1471,7 @@ def valider_proposition(prop, etat: dict, ctx: dict, p: dict, series: dict) -> d
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 9. Contexte, scan et commandes
+# 9. Contexte et scan
 # ════════════════════════════════════════════════════════════════════════════
 
 def contexte_depuis_collecte(collecte: dict, p: dict) -> dict:
@@ -1410,8 +1495,8 @@ def contexte_depuis_collecte(collecte: dict, p: dict) -> dict:
 
 
 def series_depuis_collecte(collecte: dict, p: dict) -> dict:
-    """Normalise les séries de l'univers et des indices demandés."""
-    cles = set(p["univers"]) | {u.get("indice") or p["indice_reference"] for u in p["univers"].values()}
+    """Normalise les séries de l'univers, de leurs indices et de l'indice de référence de la poche."""
+    cles = set(p["univers"]) | {u.get("indice") or p["indice_reference"] for u in p["univers"].values()} | {p["indice_reference"]}
     brutes = collecte.get("series") or {}
     out = {}
     for k in sorted(x for x in cles if x):
@@ -1421,10 +1506,10 @@ def series_depuis_collecte(collecte: dict, p: dict) -> dict:
     return out
 
 
-def scan(p: dict, etat: dict, collecte: dict) -> dict:
+def scan(p: dict, etat: dict, collecte: dict, ctx=None, series=None) -> dict:
     """Verdict de tout l'univers, sans agent : l'agent n'approfondit que les candidats."""
-    ctx = contexte_depuis_collecte(collecte, p)
-    series = series_depuis_collecte(collecte, p)
+    ctx = ctx or contexte_depuis_collecte(collecte, p)
+    series = series or series_depuis_collecte(collecte, p)
     eq = equity(etat)
     niveau = niveau_disjoncteur(etat["disjoncteur"]["niveau"], drawdown_poche(etat), p)
     res = {}
@@ -1443,6 +1528,760 @@ def scan(p: dict, etat: dict, collecte: dict) -> dict:
             "a_recouper": [r["cle"] for r in ordre if r["verdict"] == "LONG_OK"],
             "verdicts": res, "version": VERSION}
 
+
+# ════════════════════════════════════════════════════════════════════════════
+# 10. Exécution quotidienne : mode, contrôle des données, rejeu des séances, évènements
+# ════════════════════════════════════════════════════════════════════════════
+# evaluer() fait avancer l'état séance par séance (exécutions simulées à l'ouverture, barre de chaque position,
+# expiration des propositions, freins, point d'historique), exactement comme le feraient autant de runs
+# quotidiens : un rattrapage et des runs quotidiens donnent le même état (testé). Les évènements sont
+# dédoublonnés par identifiant (séance, type, ligne) : rejouer une séance ne notifie jamais deux fois.
+
+class ErreurEtat(Exception):
+    """Aucun état intègre (ni courant, ni sauvegarde), ou état incohérent avec les paramètres."""
+
+    def __init__(self, erreurs):
+        super().__init__(" ; ".join(erreurs))
+        self.erreurs = list(erreurs)
+
+
+class ErreurParams(Exception):
+    """Paramètres valides mais non gérés par cette version (mode réel)."""
+
+
+EVENEMENTS_NOTIFIES = {"ENTREE_EXECUTEE", "ENTREE_ANNULEE", "SORTIE_PLANIFIEE", "POSITION_CLOTUREE",
+                       "DISJONCTEUR_RISQUE_DIVISE", "DISJONCTEUR_GEL", "JAMBE_SUSPENDUE", "ARRET_POCHE",
+                       "DONNEE_BLOQUANTE", "RATTRAPAGE_TROP_LONG", "REVUE_12_MOIS"}
+LIBELLES_EVENEMENTS = {
+    "ENTREE_EXECUTEE": "Entrée simulée", "ENTREE_ANNULEE": "Entrée annulée",
+    "ENTREE_NON_EXECUTEE": "Entrée non exécutée, encore valable", "TP1_ATTEINT": "Objectif TP1 atteint",
+    "STOP_RELEVE": "Stop relevé", "STOP_TOUCHE": "Stop touché", "SORTIE_PLANIFIEE": "Sortie décidée",
+    "SORTIE_EXECUTEE": "Sortie exécutée", "POSITION_CLOTUREE": "Position clôturée",
+    "PROPOSITION_EXPIREE": "Proposition expirée", "DISJONCTEUR_RISQUE_DIVISE": "Frein : risque divisé",
+    "DISJONCTEUR_GEL": "Frein : GEL", "DISJONCTEUR_NORMAL": "Retour au régime normal",
+    "JAMBE_SUSPENDUE": "Jambe discrétionnaire suspendue", "ARRET_POCHE": "ARRÊT de la poche",
+    "DONNEE_BLOQUANTE": "Séance non traitée (données)", "RATTRAPAGE_TROP_LONG": "Séance non traitée (retard)",
+    "REVUE_12_MOIS": "Revue des 12 mois"}
+LIBELLES_MOTIFS = {
+    "ANNULEE_ECART": "ouverture au-dessus de la limite d'achat", "ANNULEE_SOUS_STOP": "ouverture sous le stop",
+    "ANNULEE_FINANCEMENT": "cash insuffisant", "ANNULEE_EXPIREE": "proposition expirée",
+    "ANNULEE_FREIN_GEL_POCHE": "gel de la poche", "ANNULEE_FREIN_ARRET_POCHE": "arrêt de la poche",
+    "ANNULEE_FREIN_JAMBE_SUSPENDUE": "jambe discrétionnaire suspendue",
+    "ANNULEE_FREIN_RISQUE_DIVISE": "risque divisé depuis l'enregistrement"}
+
+
+def exiger_papier(p: dict) -> None:
+    if p["mode"] != "papier":
+        raise ErreurParams("mode « reel » non géré : les exécutions réelles doivent être confirmées par l'utilisateur (Phase 5)")
+
+
+def restaurer_etat(etat, sauvegardes=None):
+    """L'état courant s'il est intègre, sinon la première sauvegarde intègre (N−1, N−2…).
+    Renvoie (état, origine, erreurs de l'état courant) ; état None si aucun n'est utilisable."""
+    v = verifier_etat(etat)
+    if v["ok"]:
+        return etat, "COURANT", []
+    for i, s in enumerate(sauvegardes or []):
+        if verifier_etat(s)["ok"]:
+            return s, f"SAUVEGARDE_{i + 1}", v["erreurs"]
+    return None, "AUCUN", v["erreurs"]
+
+
+def controle_coherence(p: dict, etat: dict) -> list:
+    """Paramètres et état doivent décrire la même poche."""
+    err = []
+    if etat["mode"] != p["mode"]:
+        err.append(f"mode de l'état ({etat['mode']}) différent de celui des paramètres ({p['mode']})")
+    if abs(etat["capital"]["initial"] - float(p["capital_initial_eur"])) > 1e-9:
+        err.append("capital_initial_eur modifié depuis la création de l'état : un apport se déclare avec la commande decision")
+    return err
+
+
+def determiner_mode(etat: dict, cible: dt.date, marche: str = "XPAR") -> dict:
+    """CONTROLE : séance cible déjà traitée (aucune écriture). OFFICIEL : une séance à traiter. RATTRAPAGE : plusieurs
+    (une poche sans séance de départ ne traite que sa séance cible). BLOQUE_RATTRAPAGE : plus de LIMITE_RATTRAPAGE
+    séances en retard, revue manuelle (positions et stops à vérifier chez le courtier avant de rejouer)."""
+    dernier = _date(etat["derniere_seance"]) if etat["derniere_seance"] else None
+    out = {"seance_cible": cible.isoformat(), "derniere_seance": _iso(dernier), "seances_a_traiter": []}
+    if dernier is not None and dernier >= cible:
+        raison = "séance cible déjà traitée" if dernier == cible else "état en avance sur la séance cible (collecte ancienne ?)"
+        return {**out, "mode": "CONTROLE", "raison": raison}
+    a_traiter = coeur().seances_entre(dernier, cible, marche, limite=LIMITE_RATTRAPAGE + 1)
+    if len(a_traiter) > LIMITE_RATTRAPAGE:
+        return {**out, "mode": "BLOQUE_RATTRAPAGE", "raison": f"plus de {LIMITE_RATTRAPAGE} séances en retard : revue manuelle"}
+    out["seances_a_traiter"] = [d.isoformat() for d in a_traiter]
+    if len(a_traiter) > 1:
+        return {**out, "mode": "RATTRAPAGE", "raison": f"{len(a_traiter) - 1} séance(s) manquée(s)"}
+    return {**out, "mode": "OFFICIEL", "raison": "séance cible non traitée"}
+
+
+def _indice_date(S: dict, d: dt.date):
+    """Position de la barre datée d dans la série normalisée, ou None."""
+    i = bisect.bisect_left(S["d"], d)
+    return i if i < len(S["d"]) and S["d"][i] == d else None
+
+
+def _barre(S: dict, i: int) -> dict:
+    return {"d": S["d"][i], "o": S["o"][i], "h": S["h"][i], "b": S["b"][i], "c": S["c"][i]}
+
+
+def _atr_a(S: dict, i: int, n: int):
+    """ATR calculé sans regarder au-delà de la barre i (pas d'anticipation lors d'un rejeu)."""
+    return atr({"h": S["h"][:i + 1], "b": S["b"][:i + 1], "c": S["c"][:i + 1]}, n)
+
+
+def cles_a_controler(etat: dict, a_traiter: list) -> list:
+    """Lignes détenues, et lignes dont une exécution simulée tombe dans les séances à traiter."""
+    cible = a_traiter[-1]
+    return sorted({pos["cle"] for pos in etat["positions"].values()}
+                  | {x["cle"] for x in etat["propositions"].values() if _date(x["date_entree_prevue"]) <= cible})
+
+
+def controler_donnees(p: dict, etat: dict, ctx: dict, series: dict, a_traiter: list) -> list:
+    """Une donnée douteuse sur une ligne détenue ou à exécuter fausserait stops, sorties et valorisation : l'état
+    n'avance pas. Contrôles : instrument connu, série lisible (aucune anomalie bloquante), ajustée des splits, sur la
+    bonne place, une barre pour chaque séance à traiter, clôture de la séance cible recoupée par deux sources et
+    cohérente avec la série. Renvoie [{cle, motifs, detail}] (vide si tout est en ordre).
+    Limite connue : seule la clôture de la séance cible est recoupée ; les barres des séances rattrapées viennent de
+    la série seule (la source déclarée), après les contrôles de cohérence de normaliser_serie."""
+    cible = a_traiter[-1]
+    out = []
+    for cle in cles_a_controler(etat, a_traiter):
+        u = p["univers"].get(cle)
+        if u is None:
+            out.append({"cle": cle, "motifs": ["HORS_UNIVERS"],
+                        "detail": "ligne absente des paramètres : ne la retirer qu'après sa sortie"})
+            continue
+        S, motifs, details = series[cle], [], []
+        for a in S["anomalies"]:
+            if a["bloquant"] and a["code"] not in motifs:
+                motifs.append(a["code"])
+                details.append(a["detail"])
+        if S.get("marche") != u["marche"]:
+            motifs.append("MARCHE_DIFFERENT")
+        if not S.get("ajuste_splits"):
+            motifs.append("SERIE_NON_AJUSTEE")
+        absentes = [d.isoformat() for d in a_traiter if _indice_date(S, d) is None]
+        if absentes and "SERIE_ILLISIBLE" not in motifs:
+            motifs.append("BARRE_ABSENTE")
+            details.append("séance(s) sans barre : " + ", ".join(absentes[:5]))
+        i = _indice_date(S, cible)
+        code, detail = controle_cloture(ctx, cle, cible, u, None if i is None else S["c"][i])
+        if code:
+            motifs.append(code)
+            details.append(detail)
+        if motifs:
+            out.append({"cle": cle, "motifs": motifs, "detail": " ; ".join(details)})
+    return out
+
+
+def _evenement(seance: str, type_: str, cle: str, detail: str, donnees: dict, instant: str) -> dict:
+    ident = coeur().cle_evenement("PO", type_, seance, f"{cle}|{detail}|{donnees.get('id', '')}")
+    return {"id": ident, "regle": "PO", "type": type_, "cle": cle, "detail": detail, "seance": seance,
+            "notifier": type_ in EVENEMENTS_NOTIFIES, "donnees": donnees, "cree_le": instant}
+
+
+def _indice_a(series: dict, p: dict, d):
+    """Clôture de l'indice de référence à la date d, si sa série est exploitable."""
+    S = series.get(p["indice_reference"])
+    if S is None or d is None or any(a["bloquant"] for a in S["anomalies"]):
+        return None
+    i = _indice_date(S, d)
+    return None if i is None else S["c"][i]
+
+
+def _fin_de_semaine(d: dt.date, marche: str = "XPAR") -> bool:
+    return coeur().seance_suivante(d, marche).isocalendar()[:2] != d.isocalendar()[:2]
+
+
+def _point_historique(etat: dict, p: dict, series: dict, d: dt.date, force: bool = False) -> bool:
+    """Point de valorisation pour la comparaison à l'indice : point de départ, puis dernière séance de chaque semaine."""
+    idx = _indice_a(series, p, d)
+    if idx is None or (not force and not _fin_de_semaine(d)):
+        return False
+    if etat["historique"] and _date(etat["historique"][-1]["d"]) >= d:
+        return False
+    pt = {"d": d.isoformat(), "eq": _arrondi(equity(etat), 2), "verse": etat["capital"]["verse_total"], "idx": idx}
+    etat["historique"] = (etat["historique"] + [pt])[-HISTORIQUE_MAX:]
+    return True
+
+
+def annuler_propositions_freinees(etat: dict) -> list:
+    """Une proposition en attente ne survit pas à un frein : arrêt, gel, jambe discrétionnaire suspendue, ou risque
+    divisé alors qu'elle a été dimensionnée en régime normal. Renvoie [(id, clé, raison)] des propositions retirées."""
+    niveau, arret = etat["disjoncteur"]["niveau"], etat["arret"]["actif"]
+    out = []
+    for pid in sorted(etat["propositions"]):
+        pr = etat["propositions"][pid]
+        if arret:
+            raison = "ARRET_POCHE"
+        elif niveau == "GEL":
+            raison = "GEL_POCHE"
+        elif pr["jambe"] == "discretionnaire" and etat["suspensions"]["discretionnaire"]["active"]:
+            raison = "JAMBE_SUSPENDUE"
+        elif niveau == "RISQUE_DIVISE" and pr.get("niveau") == "NORMAL":
+            raison = "RISQUE_DIVISE"
+        else:
+            continue
+        del etat["propositions"][pid]
+        out.append((pid, pr["cle"], raison))
+    return out
+
+
+def rejouer_seance(etat: dict, p: dict, s: dt.date, series: dict, instant: str) -> list:
+    """Fait avancer `etat` (en place) d'une séance `s` dont les données sont déjà contrôlées. Ordre :
+    1. propositions encore valables : exécution simulée à l'ouverture (annulées si un frein est actif) ;
+    2. barre de la séance pour chaque position (stop, objectif, sortie planifiée, stop à cliquet, sortie au temps) ;
+    3. propositions arrivées à expiration ; 4. freins ; 5. point d'historique. Renvoie les évènements créés."""
+    c = coeur()
+    jour, evts = s.isoformat(), []
+
+    def evt(type_, cle, detail, **donnees):
+        evts.append(_evenement(jour, type_, cle, detail, donnees, instant))
+
+    if not etat["historique"]:
+        depart = _date(etat["derniere_seance"]) if etat["derniere_seance"] else c.seance_precedente(s, "XPAR")
+        _point_historique(etat, p, series, depart, force=True)
+    for pid, cle, raison in annuler_propositions_freinees(etat):
+        evt("ENTREE_ANNULEE", cle, "ANNULEE_FREIN_" + raison, id=pid)
+    for pid in sorted(etat["propositions"]):
+        pr = etat["propositions"][pid]
+        if s < _date(pr["date_entree_prevue"]):
+            continue
+        S = series[pr["cle"]]
+        pos, motif = ouvrir_position(etat, pid, S["o"][_indice_date(S, s)], s, p)
+        if pos:
+            evt("ENTREE_EXECUTEE", pos["cle"], f"{pos['unites']} titre(s) à {c.fmt_eur(pos['entree'])}", id=pid,
+                jambe=pos["jambe"], unites=pos["unites"], prix=pos["entree"], stop=pos["stop"], tp1=pos["tp1_prix"],
+                risque_eur=pr["risque_eur"])
+        elif motif:
+            evt("ENTREE_ANNULEE" if pid not in etat["propositions"] else "ENTREE_NON_EXECUTEE", pr["cle"], motif, id=pid)
+    for pid in sorted(etat["positions"]):
+        cle = etat["positions"][pid]["cle"]
+        S = series[cle]
+        i = _indice_date(S, s)
+        for e in appliquer_barre(etat, pid, _barre(S, i), _atr_a(S, i, p["signal"]["atr"]), p):
+            donnees = {"id": pid, **{k: e[k] for k in ("ancien", "nouveau") if k in e}}
+            if e["type"] == "POSITION_CLOTUREE":
+                rec = etat["journal"][-1]
+                donnees.update({k: rec[k] for k in ("R_net", "pnl_eur", "raison", "jambe", "sessions", "entree", "sortie_moy", "date_entree")})
+            evt(e["type"], cle, e["detail"], **donnees)
+    avant = {k: x["cle"] for k, x in etat["propositions"].items()}
+    for pid in purger_propositions(etat, s):
+        evt("PROPOSITION_EXPIREE", avant[pid], "non exécutée avant son expiration", id=pid)
+    niv0 = etat["disjoncteur"]["niveau"]
+    sus0 = etat["suspensions"]["discretionnaire"]["active"]
+    arr0 = etat["arret"]["actif"]
+    gf = maj_garde_fous(etat, p, s)
+    if gf["niveau"] != niv0:
+        type_ = {"RISQUE_DIVISE": "DISJONCTEUR_RISQUE_DIVISE", "GEL": "DISJONCTEUR_GEL", "NORMAL": "DISJONCTEUR_NORMAL"}[gf["niveau"]]
+        evt(type_, "", f"{niv0} → {gf['niveau']} (drawdown {c.fmt_pct(gf['drawdown'], 1)})", drawdown=gf["drawdown"])
+    if gf["jambe_discretionnaire_suspendue"] and not sus0:
+        evt("JAMBE_SUSPENDUE", "", "plancher de R cumulé de la jambe discrétionnaire atteint")
+    if gf["arret"] and not arr0:
+        evt("ARRET_POCHE", "", " ; ".join(etat["arret"]["motifs"]))
+    for pid, cle, raison in annuler_propositions_freinees(etat):
+        evt("ENTREE_ANNULEE", cle, "ANNULEE_FREIN_" + raison, id=pid)
+    _point_historique(etat, p, series, s)
+    etat["derniere_seance"] = jour
+    return evts
+
+
+def chainer_points(pts: list):
+    """Rendements chaînés de la poche (Dietz modifié : un flux est supposé au milieu de sa période) et de l'indice."""
+    rp = ri = 1.0
+    for a, b in zip(pts, pts[1:]):
+        flux = b["verse"] - a["verse"]
+        base = a["eq"] + flux / 2
+        if base > 0:
+            rp *= 1 + (b["eq"] - a["eq"] - flux) / base
+        ri *= b["idx"] / a["idx"]
+    return rp - 1, ri - 1
+
+
+def performance(etat: dict, date_now, idx_now) -> dict:
+    """Poche contre indice de référence depuis le premier point d'historique. Prix hors dividendes des deux côtés ;
+    les versements et retraits sont neutralisés ; le cash inactif de la poche pèse sur son rendement (c'est
+    l'alternative réelle : détenir l'indice avec le même capital)."""
+    pts = [x for x in etat["historique"] if x["idx"] is not None]
+    if date_now is not None and idx_now is not None and (not pts or _date(pts[-1]["d"]) < date_now):
+        pts = pts + [{"d": _iso(date_now), "eq": equity(etat), "verse": etat["capital"]["verse_total"], "idx": idx_now}]
+    if len(pts) < 2:
+        return {"disponible": False, "mois": 0.0, "points": len(pts)}
+    rp, ri = chainer_points(pts)
+    mois = (_date(pts[-1]["d"]) - _date(pts[0]["d"])).days / 30.4375
+    return {"disponible": True, "depuis": pts[0]["d"], "jusqu_au": pts[-1]["d"], "mois": _arrondi(mois, 2),
+            "poche": _arrondi(rp, 6), "indice": _arrondi(ri, 6), "ecart": _arrondi(rp - ri, 6), "points": len(pts)}
+
+
+def controle_revue_12_mois(etat: dict, perf: dict, seance: str, instant: str) -> list:
+    """Critère d'arrêt écrit à l'avance : après 12 mois (puis 24, …), une poche sous l'indice appelle une revue.
+    Chaque échéance n'est contrôlée qu'une fois (suivi.revue_12m_k) ; le résultat est conservé dans suivi.revues_12m."""
+    if not perf.get("disponible"):
+        return []
+    k = int(perf["mois"] // 12)
+    if k < 1 or k <= etat["suivi"]["revue_12m_k"]:
+        return []
+    sous = perf["poche"] < perf["indice"]
+    etat["suivi"]["revue_12m_k"] = k
+    etat["suivi"]["revues_12m"] = (etat["suivi"]["revues_12m"] + [
+        {"k": k, "date": seance, "poche": perf["poche"], "indice": perf["indice"], "sous_indice": sous}])[-10:]
+    if not sous:
+        return []
+    c = coeur()
+    return [_evenement(seance, "REVUE_12_MOIS", "", f"{12 * k} mois : poche {c.fmt_pct(perf['poche'], 1)} contre indice "
+                       f"{c.fmt_pct(perf['indice'], 1)}", {"k": k, "poche": perf["poche"], "indice": perf["indice"]}, instant)]
+
+
+def statut_freins(etat: dict, p: dict, date) -> dict:
+    """Distance de chaque frein à son seuil (les critères d'arrêt sont écrits à l'avance dans les paramètres)."""
+    d, c = p["disjoncteurs"], etat["compteurs"]
+    base, sd = etat["arret"]["base"], etat["suspensions"]["discretionnaire"]
+    n, somme = c["n"] - base["n"], c["somme_r"] - base["somme_r"]
+    return {"disjoncteur": {"niveau": etat["disjoncteur"]["niveau"], "depuis": etat["disjoncteur"]["depuis"],
+                            "drawdown": _arrondi(drawdown_poche(etat), 4), "seuil_demi_risque": d["dd_demi_risque"],
+                            "seuil_gel": d["dd_gel"], "seuil_reprise": d["dd_reprise"]},
+            "jambe_discretionnaire": {"suspendue": sd["active"], "plancher": d["plancher_r_discretionnaire"],
+                                      "r_cumule": _arrondi(c["par_jambe"]["discretionnaire"]["somme_r"] - sd["r_ref"], 4)},
+            "arret": {"actif": etat["arret"]["actif"], "motifs": list(etat["arret"]["motifs"]), "trades": n,
+                      "trades_requis": d["arret_min_trades"], "esperance_r": _arrondi(somme / n, 4) if n else None,
+                      "violations_mois": len(violations_du_mois(etat, date)), "violations_max": d["arret_violations_mois"]}}
+
+
+def indicateurs(etat: dict, p: dict, perf: dict, date) -> dict:
+    cap, eq = etat["capital"], equity(etat)
+    return {"valeur": {"poche_eur": _arrondi(eq, 2), "cash_eur": _arrondi(cap["cash"], 2),
+                       "investi_pct": _arrondi(1 - cap["cash"] / eq, 4) if eq > 0 else 0.0,
+                       "capital_initial_eur": cap["initial"], "verse_total_eur": cap["verse_total"],
+                       "plus_value_eur": _arrondi(eq - cap["initial"] - cap["verse_total"], 2)},
+            "drawdown": {"actuel": _arrondi(drawdown_poche(etat), 4), "max": etat["stats"]["dd_max"],
+                         "max_date": etat["stats"]["dd_max_date"], "hwm": cap["hwm"]},
+            "global": kpi(etat["compteurs"]), "jambes": {j: kpi(etat["compteurs"]["par_jambe"][j]) for j in JAMBES},
+            "performance": perf, "freins": statut_freins(etat, p, date)}
+
+
+def ordres_actifs(etat: dict) -> dict:
+    """Ordres qui devraient exister chez le courtier à l'issue de la séance traitée. Un instantané, pas un delta :
+    une journée manquée se corrige d'elle-même à la lecture suivante."""
+    achats = [{"id": x["id"], "cle": x["cle"], "jambe": x["jambe"], "unites": x["unites"], "reference": x["entree_ref"],
+               "limite": x["limite_achat"], "a_partir_du": x["date_entree_prevue"], "jusqu_au": x["expire_le"],
+               "stop_a_poser": x["stop"], "risque_eur": x["risque_eur"]} for _, x in sorted(etat["propositions"].items())]
+    positions = [{"id": x["id"], "cle": x["cle"], "jambe": x["jambe"], "theme": x["theme"], "unites": x["unites"],
+                  "date_entree": x["date_entree"], "entree": x["entree"], "dernier_cours": x["dernier_cours"],
+                  "stop": x["stop"], "stop_initial": x["stop_initial"], "sessions": x["sessions"],
+                  "tp1": None if x["tp1_pris"] else {"prix": x["tp1_prix"], "unites": x["tp1_unites"]},
+                  "vente_a_l_ouverture": x["ordre_sortie"]["raison"] if x["ordre_sortie"] else None,
+                  "r_latent": _arrondi((x["dernier_cours"] - x["entree"]) / x["R_unitaire"], 3)}
+                 for _, x in sorted(etat["positions"].items())]
+    return {"achats": achats, "positions": positions}
+
+
+def _evenements_a_envoyer(etat: dict, cible: dt.date, crees: list) -> list:
+    """Évènements à remettre à l'agent, marqués envoyés dans l'état. Le cœur ne remet que ceux de moins de
+    FENETRE_ENVOI_JOURS jours (pas de rattrapage massif d'anciennes nouvelles) ; or un rattrapage rejoue des séances plus
+    anciennes dont les évènements, neufs pour l'utilisateur, ne doivent pas se perdre en silence (un stop touché il y a
+    huit jours, par exemple) : ceux que ce run vient de créer sont donc toujours remis, quel que soit l'âge de leur séance."""
+    c, frais, out = coeur(), set(crees), []
+    for e in etat["evenements"]:
+        age = (cible - _date(e.get("seance") or cible.isoformat())).days
+        if e.get("notifier") and not e.get("envoye") and (e["id"] in frais or age <= c.FENETRE_ENVOI_JOURS):
+            e["envoye"] = True
+            out.append(dict(e))
+    return out
+
+
+def evaluer(p: dict, etat_prec, collecte: dict, sauvegardes=None) -> dict:
+    """Exécution quotidienne. Ne modifie pas ses arguments ; déterministe (mêmes entrées, mêmes sorties).
+
+    Modes : OFFICIEL (une séance à traiter), RATTRAPAGE (plusieurs), CONTROLE (déjà traitée : aucune écriture),
+    BLOQUE_DONNEES (une donnée douteuse : l'état n'avance pas, seule l'alerte est écrite) et BLOQUE_RATTRAPAGE
+    (retard supérieur à LIMITE_RATTRAPAGE séances). Lève ErreurEtat (aucun état intègre, état incohérent avec les
+    paramètres) ou ErreurParams (mode réel)."""
+    exiger_papier(p)
+    c = coeur()
+    etat0, origine, erreurs_courant = restaurer_etat(copy.deepcopy(etat_prec), copy.deepcopy(sauvegardes or []))
+    if etat0 is None:
+        raise ErreurEtat(erreurs_courant)
+    incoherences = controle_coherence(p, etat0)
+    if incoherences:
+        raise ErreurEtat(incoherences)
+    ctx = contexte_depuis_collecte(collecte, p)
+    series = series_depuis_collecte(collecte, p)
+    cible, instant = ctx["seances"]["XPAR"], ctx["maintenant"].isoformat()
+    run = collecte.get("run") or {}
+    mode = determiner_mode(etat0, cible)
+    etat = copy.deepcopy(etat0)
+    evts, blocages, traitees = [], [], []
+    if mode["mode"] in ("OFFICIEL", "RATTRAPAGE"):
+        a_traiter = [_date(x) for x in mode["seances_a_traiter"]]
+        blocages = controler_donnees(p, etat, ctx, series, a_traiter)
+        if blocages:
+            mode = {**mode, "mode": "BLOQUE_DONNEES", "raison": "données douteuses : " + ", ".join(b["cle"] for b in blocages)}
+            evts.append(_evenement(cible.isoformat(), "DONNEE_BLOQUANTE", "",
+                                   " ; ".join(f"{b['cle']} : {', '.join(b['motifs'])}" for b in blocages),
+                                   {"blocages": blocages}, instant))
+        else:
+            for s in a_traiter:
+                evts += rejouer_seance(etat, p, s, series, instant)
+                traitees.append(s.isoformat())
+    elif mode["mode"] == "BLOQUE_RATTRAPAGE":
+        evts.append(_evenement(cible.isoformat(), "RATTRAPAGE_TROP_LONG", "", mode["raison"], {}, instant))
+    d_etat = _date(etat["derniere_seance"]) if etat["derniere_seance"] else None
+    perf = performance(etat, d_etat, _indice_a(series, p, d_etat)) if d_etat else {"disponible": False, "mois": 0.0, "points": 0}
+    if traitees:
+        evts += controle_revue_12_mois(etat, perf, cible.isoformat(), instant)
+    ecrire = mode["mode"] != "CONTROLE"
+    crees, a_envoyer = [], []
+    if ecrire:
+        for e in evts:
+            if c.ajouter_evenement(etat, e)[1]:
+                crees.append(e["id"])
+        etat["run_seq"] = etat0["run_seq"] + 1
+        etat["journal_runs"] = (etat["journal_runs"] + [{
+            "run_id": run.get("run_id"), "instant": instant, "mode": mode["mode"], "seance": cible.isoformat(),
+            "seances": traitees, "evenements_crees": crees, "version": VERSION}])[-c.JOURNAL_RUNS_MAX:]
+        a_envoyer = _evenements_a_envoyer(etat, cible, crees)      # marqués envoyés avant le scellement
+        c.purger_evenements(etat, cible)
+        sceller(etat)
+    ids_avant = {x["id"] for x in etat0["journal"]}
+    a_jour = etat["derniere_seance"] == cible.isoformat()
+    modifie = ecrire or origine != "COURANT"
+    return {"version": VERSION, "mode": mode, "origine_etat": origine, "erreurs_etat_courant": erreurs_courant,
+            "seances_traitees": traitees, "blocages": blocages, "evenements": evts, "evenements_crees": crees,
+            "a_envoyer": a_envoyer, "trades_clos": [x for x in etat["journal"] if x["id"] not in ids_avant],
+            "indicateurs": indicateurs(etat, p, perf, d_etat or cible), "ordres": ordres_actifs(etat),
+            "scan": scan(p, etat, collecte, ctx, series) if a_jour else None,
+            "etat": etat, "etat_modifie": modifie, "sauvegardes": [etat0] if modifie else list(sauvegardes or [])[:1]}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 11. Notifications et rapport (texte produit par le code, aucun commentaire à compléter par l'agent)
+# ════════════════════════════════════════════════════════════════════════════
+
+def _r(x, n=2) -> str:
+    return "n.d." if x is None else ("+" if x > 0 else "") + coeur().fmt_nombre(x, n) + " R"
+
+
+def _pct_signe(x, n=1) -> str:
+    return "n.d." if x is None else ("+" if x > 0 else "") + coeur().fmt_pct(x, n)
+
+
+def _motif(code: str) -> str:
+    return LIBELLES_MOTIFS.get(code, code)
+
+
+def _texte_notification(e: dict):
+    """(push, message) d'un évènement. Le push tient en une ligne, sans montant en euros (écran verrouillé)."""
+    c, d, cle = coeur(), e.get("donnees") or {}, e.get("cle") or ""
+    ligne = f"**PO · {LIBELLES_EVENEMENTS.get(e['type'], e['type'])}" + (f" · {cle}" if cle else "") \
+            + f"** (séance du {c.fmt_date(e['seance'])}, réf. {e['id']})"
+    corps = [ligne, ""]
+    if e["type"] == "ENTREE_EXECUTEE":
+        push = f"PO {cle} : achat simulé exécuté à l'ouverture ({d.get('jambe')}). Voir le rapport."
+        corps.append(f"- {d.get('unites')} titre(s) à {c.fmt_eur(d.get('prix'))} ; stop {c.fmt_eur(d.get('stop'))} ; "
+                     f"objectif TP1 {c.fmt_eur(d.get('tp1'))} ; risque {c.fmt_eur(d.get('risque_eur'))}.")
+        corps.append("- À reproduire chez le courtier seulement en mode réel (Phase 5).")
+    elif e["type"] == "ENTREE_ANNULEE":
+        push = f"PO {cle} : achat annulé ({_motif(e['detail'])}). Retirer l'ordre s'il a été placé."
+        corps.append(f"- Motif : {_motif(e['detail'])}.")
+    elif e["type"] == "SORTIE_PLANIFIEE":
+        push = f"PO {cle} : sortie décidée, exécutée à la prochaine ouverture."
+        corps.append(f"- {e['detail']}.")
+    elif e["type"] == "POSITION_CLOTUREE":
+        push = f"PO {cle} : position clôturée ({_r(d.get('R_net'))}, {d.get('raison')})."
+        corps.append(f"- Entrée du {c.fmt_date(d.get('date_entree'))} à {c.fmt_eur(d.get('entree'))}, sortie moyenne "
+                     f"{c.fmt_eur(d.get('sortie_moy'))}, {d.get('sessions')} séance(s) ; résultat net de coûts {_r(d.get('R_net'), 3)} "
+                     f"({c.fmt_eur(d.get('pnl_eur'))}), motif {d.get('raison')}.")
+    elif e["type"] == "DISJONCTEUR_RISQUE_DIVISE":
+        push = "PO : drawdown de la poche, risque par trade divisé par 2 jusqu'au retour sous le seuil de reprise."
+        corps.append(f"- {e['detail']}.")
+    elif e["type"] == "DISJONCTEUR_GEL":
+        push = "PO : GEL de la poche, plus aucune entrée ; revue obligatoire."
+        corps.append(f"- {e['detail']}. Seule une décision humaine motivée (decision LEVER_GEL) lève le gel.")
+    elif e["type"] == "JAMBE_SUSPENDUE":
+        push = "PO : jambe discrétionnaire suspendue (plancher de R atteint) ; revue obligatoire."
+        corps.append(f"- {e['detail']}. Levée par décision humaine motivée (LEVER_SUSPENSION).")
+    elif e["type"] == "ARRET_POCHE":
+        push = "PO : ARRÊT de la poche (critère d'arrêt atteint) ; revue obligatoire."
+        corps.append(f"- {e['detail']}. Aucune entrée jusqu'à une décision humaine motivée (LEVER_ARRET).")
+    elif e["type"] == "DONNEE_BLOQUANTE":
+        n = len(d.get("blocages", []))
+        push = f"PO : séance non traitée, données douteuses sur {n} ligne(s). Voir le rapport."
+        corps += [f"- {b['cle']} : {', '.join(b['motifs'])}" + (f" ({b['detail']})" if b.get("detail") else "") for b in d.get("blocages", [])]
+        corps.append("- L'état n'a pas avancé ; la prochaine exécution reprendra cette séance.")
+    elif e["type"] == "RATTRAPAGE_TROP_LONG":
+        push = "PO : retard trop long, séance non traitée ; revue manuelle des positions."
+        corps.append(f"- {e['detail']}.")
+    elif e["type"] == "REVUE_12_MOIS":
+        push = "PO : 12 mois écoulés, poche sous l'indice de référence ; revue prévue."
+        corps.append(f"- {e['detail']}. Critère d'arrêt écrit à l'avance : revue de la stratégie.")
+    else:
+        push = f"PO : {LIBELLES_EVENEMENTS.get(e['type'], e['type'])} {cle}".strip()
+        corps.append(f"- {e['detail']}.")
+    corps += ["", "*Aucun ordre n'a été passé. Simulation. Analyse, pas conseil réglementé.*"]
+    return push, "\n".join(corps)
+
+
+def composer_notifications(res: dict) -> list:
+    """Textes prêts à envoyer pour les évènements remis par evaluer (`a_envoyer`)."""
+    out, cible = [], res["mode"]["seance_cible"]
+    for e in res["a_envoyer"]:
+        push, message = _texte_notification(e)
+        if e["seance"] != cible:                      # évènement d'une séance rejouée en rattrapage : le dater
+            push = f"({coeur().fmt_date(e['seance'])}) " + push
+        out.append({"id": e["id"], "push": (f"[{e['id']}] " + push)[:199], "message": message})
+    return out
+
+
+def rapport(p: dict, res: dict) -> str:
+    """Rapport quotidien en français, entièrement produit par le code."""
+    c = coeur()
+    fe, fd, fp, fn = c.fmt_eur, c.fmt_date, c.fmt_pct, c.fmt_nombre
+    etat, m, ind, ordres = res["etat"], res["mode"], res["indicateurs"], res["ordres"]
+    cible = _date(m["seance_cible"])
+    L = [f"**Poche offensive — SIMULATION (papier)** · séance du {fd(cible)} · mode {m['mode']} · run n° {etat['run_seq']}",
+         "*Aucun ordre n'a été passé. Les exécutions décrites sont simulées (ouverture de séance, coûts compris).*", ""]
+    al = []
+    if res["origine_etat"] != "COURANT":
+        al.append(f"**État restauré depuis la sauvegarde ({res['origine_etat']})** : l'état courant était illisible "
+                  f"({(res['erreurs_etat_courant'] or ['?'])[0]}). Vérifier le document d'état.")
+    if m["mode"] == "BLOQUE_DONNEES":
+        al.append("**Séance non traitée : données douteuses.** L'état n'a pas avancé ; corriger la collecte puis relancer.")
+        al += ["  - " + b["cle"] + " : " + ", ".join(b["motifs"]) + (f" ({b['detail']})" if b.get("detail") else "") for b in res["blocages"]]
+    elif m["mode"] == "BLOQUE_RATTRAPAGE":
+        al.append(f"**Séance non traitée : {m['raison']}.** Vérifier positions et stops chez le courtier, puis repartir d'un état daté.")
+    elif m["mode"] == "CONTROLE":
+        al.append(f"Contrôle : {m['raison']} ; l'état n'est pas modifié.")
+    fr = ind["freins"]
+    if etat["arret"]["actif"]:
+        al.append("**ARRÊT de la poche** : " + " ; ".join(etat["arret"]["motifs"]) + ". Aucune entrée ; revue obligatoire. "
+                  "Les positions ouvertes gardent leur stop et leur plan de sortie.")
+    if fr["disjoncteur"]["niveau"] == "GEL":
+        al.append(f"**GEL** depuis le {fd(fr['disjoncteur']['depuis'])} : drawdown {fp(fr['disjoncteur']['drawdown'], 1)}, "
+                  "plus aucune entrée ; revue obligatoire.")
+    elif fr["disjoncteur"]["niveau"] == "RISQUE_DIVISE":
+        al.append(f"**Risque divisé par 2** depuis le {fd(fr['disjoncteur']['depuis'])} : drawdown {fp(fr['disjoncteur']['drawdown'], 1)} "
+                  f"(retour au régime normal sous {fp(fr['disjoncteur']['seuil_reprise'], 0)}).")
+    if fr["jambe_discretionnaire"]["suspendue"]:
+        al.append("**Jambe discrétionnaire suspendue** : plancher de R cumulé atteint ; revue obligatoire.")
+    if al:
+        L += ["**Alertes**"] + [(x if x.startswith("  ") else "- " + x) for x in al] + [""]
+    v, dd = ind["valeur"], ind["drawdown"]
+    L += [f"**Valeur de la poche** : {fe(v['poche_eur'], 0)} (capital {fe(v['capital_initial_eur'], 0)}, versements "
+          f"{fe(v['verse_total_eur'], 0)}, plus-value {fe(v['plus_value_eur'], 0)}) · cash {fe(v['cash_eur'], 0)} · "
+          f"investi {fp(v['investi_pct'], 0)} · drawdown {fp(dd['actuel'], 1)} (maximum {fp(dd['max'], 1)})", ""]
+    P = ordres["positions"]
+    L.append(f"**Positions ouvertes ({len(P)})**")
+    if P:
+        L += ["| Ligne | Jambe | Titres | Entrée | Cours | Stop | TP1 | R latent | Séances |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for x in P:
+            tp1 = "pris" if x["tp1"] is None else fn(x["tp1"]["prix"])
+            L.append(f"| {x['cle']} | {x['jambe']} | {x['unites']} | {fn(x['entree'])} | {fn(x['dernier_cours'])} | "
+                     f"{fn(x['stop'])} | {tp1} | {_r(x['r_latent'])} | {x['sessions']} |")
+    else:
+        L.append("Aucune position.")
+    L.append("")
+    if res["evenements"]:
+        L.append("**Ce qui a changé**")
+        for e in res["evenements"]:
+            d_ = e.get("donnees") or {}
+            if e["type"] in ("ENTREE_ANNULEE", "ENTREE_NON_EXECUTEE"):
+                detail = _motif(e["detail"])
+            elif e["type"] == "STOP_RELEVE" and "nouveau" in d_:
+                detail = f"{fn(d_['ancien'])} → {fn(d_['nouveau'])}"
+            elif e["type"] == "POSITION_CLOTUREE" and "R_net" in d_:
+                detail = f"{_r(d_['R_net'])} net de coûts ({d_['raison']})"
+            else:
+                detail = e["detail"]
+            L.append(f"- {fd(e['seance'], False)} · {LIBELLES_EVENEMENTS.get(e['type'], e['type'])}"
+                     + (f" · {e['cle']}" if e["cle"] else "") + (f" : {detail}" if detail else ""))
+        L.append("")
+    if res["trades_clos"]:
+        L += ["**Trades clôturés**", "| Ligne | Jambe | Entrée | Sortie | Séances | Résultat | Motif |", "| --- | --- | --- | --- | --- | --- | --- |"]
+        for t in res["trades_clos"]:
+            L.append(f"| {t['cle']} | {t['jambe']} | {fd(t['date_entree'], False)} à {fn(t['entree'])} | {fd(t['date_sortie'], False)} à "
+                     f"{fn(t['sortie_moy'])} | {t['sessions']} | {_r(t['R_net'])} ({fe(t['pnl_eur'], 0)}) | {t['raison']} |")
+        L.append("")
+    suivante = c.seance_suivante(cible, "XPAR")
+    L.append(f"**À avoir en place avant l'ouverture du {fd(suivante, False)}** (instantané : il remplace les ordres existants)")
+    lignes = []
+    for a in ordres["achats"]:
+        lignes.append(f"- ACHAT {a['cle']} ({a['jambe']}) : {a['unites']} titre(s), limite {fe(a['limite'])} (référence {fe(a['reference'])}), "
+                      f"valable du {fd(a['a_partir_du'], False)} au {fd(a['jusqu_au'], False)} ; dès l'exécution : stop {fe(a['stop_a_poser'])}")
+    for x in P:
+        s = f"- {x['cle']} : stop {fe(x['stop'])}"
+        if x["tp1"]:
+            s += f" ; vente de {x['tp1']['unites']} titre(s) à {fe(x['tp1']['prix'])} (TP1)"
+        if x["vente_a_l_ouverture"]:
+            s += f" ; **vendre tout à l'ouverture** ({x['vente_a_l_ouverture']})"
+        lignes.append(s)
+    L += (lignes or ["Rien à placer."]) + [""]
+    sc = res.get("scan")
+    if sc:
+        ver = sc["verdicts"]
+        longs = [k for k in sc["candidats"] if ver[k]["verdict"] == "LONG_OK"]
+        veille = [k for k in sc["candidats"] if ver[k]["verdict"] == "EN_VEILLE"]
+        L.append("**Candidats du jour** (cascade déterministe ; l'agent doit encore recouper et argumenter)")
+        for k in longs:
+            v_ = ver[k]
+            t = v_.get("apercu_taille") or {}
+            L.append(f"- {k} : LONG_OK, entrée de référence {fe(v_['entree_ref'])}, stop suggéré {fe(v_['stop_suggere'])}"
+                     + (f", taille indicative {t['unites']} titre(s) (risque {fe(t['risque_eur'])})" if t.get("unites") else ""))
+        if veille:
+            L.append("- En veille (filtres passés, pas de déclencheur) : " + ", ".join(veille))
+        if not longs and not veille:
+            L.append("- Aucun candidat : NO_TRADE sur tout l'univers.")
+        L.append("")
+    L.append("**Indicateurs en R** (multiples du risque initial, nets de coûts)")
+    L += ["| | Global | Systématique | Discrétionnaire |", "| --- | --- | --- | --- |"]
+    cols = [ind["global"], ind["jambes"]["systematique"], ind["jambes"]["discretionnaire"]]
+
+    def ligne(nom, f):
+        return f"| {nom} | " + " | ".join(f(k) for k in cols) + " |"
+
+    L += [ligne("Trades clos", lambda k: str(k["n"])), ligne("Espérance", lambda k: _r(k["esperance_r"], 3)),
+          ligne("Erreur-type", lambda k: _r(k["erreur_type_r"], 3).lstrip("+") if k["erreur_type_r"] is not None else "n.d."),
+          ligne("Taux de réussite", lambda k: fp(k["taux_reussite"], 0)),
+          ligne("Gain moyen / perte moyenne", lambda k: f"{_r(k['gain_moyen_r'])} / {_r(k['perte_moyenne_r'])}"),
+          ligne("Profit factor", lambda k: fn(k["profit_factor"])), ligne("Total", lambda k: _r(k["total_r"]))]
+    g = ind["global"]
+    mini = p["disjoncteurs"]["arret_min_trades"]
+    if g["n"] < mini:
+        L.append(f"Lecture : {g['n']} trade(s) clos sur {mini} nécessaires avant tout critère d'arrêt statistique ; l'espérance mesurée "
+                 "n'est pas encore interprétable"
+                 + (f" (il en faudrait ≈ {g['trades_pour_erreur_0_1']} pour une erreur-type de 0,1 R)." if g["trades_pour_erreur_0_1"] else "."))
+    elif not g["significatif"]:
+        L.append("Lecture : l'espérance reste à moins de 2 erreurs-types de zéro ; son signe n'est pas établi.")
+    L += ["La jambe discrétionnaire ne se juge pas statistiquement (trop peu de trades) : son garde-fou est le plancher de R cumulé.", ""]
+    pf = ind["performance"]
+    if pf["disponible"]:
+        L.append(f"**Face à l'indice** depuis le {fd(pf['depuis'])} ({fn(pf['mois'], 1)} mois) : poche {_pct_signe(pf['poche'])}, indice "
+                 f"{_pct_signe(pf['indice'])}, écart {_pct_signe(pf['ecart'])} (prix, hors dividendes ; versements neutralisés ; "
+                 "le cash inactif pèse sur la poche).")
+    else:
+        L.append("**Face à l'indice** : indisponible (moins de deux points de valorisation hebdomadaires).")
+    ar = fr["arret"]
+    L += [f"**Freins** : drawdown {fp(fr['disjoncteur']['drawdown'], 1)} (risque divisé à {fp(fr['disjoncteur']['seuil_demi_risque'], 0)}, "
+          f"gel à {fp(fr['disjoncteur']['seuil_gel'], 0)}) · jambe discrétionnaire {_r(fr['jambe_discretionnaire']['r_cumule'], 1)} "
+          f"(plancher {_r(fr['jambe_discretionnaire']['plancher'], 0)}) · arrêt : {ar['trades']}/{ar['trades_requis']} trades, "
+          f"{ar['violations_mois']}/{ar['violations_max']} violations ce mois-ci", "",
+          "*Simulation. Analyse, pas conseil réglementé. Aucun ordre n'a été passé.*"]
+    return "\n".join(L)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 12. Enregistrement d'une proposition et décisions humaines
+# ════════════════════════════════════════════════════════════════════════════
+
+TYPES_DECISION = ("VERSEMENT", "RETRAIT", "LEVER_GEL", "LEVER_SUSPENSION", "LEVER_ARRET", "VIOLATION",
+                  "ABANDON_PROPOSITION", "SORTIE_PLANIFIEE")
+RAISONS_SORTIE = ("THESE_INVALIDEE", "DECISION_UTILISATEUR", "REVUE")
+
+
+def _etat_de_travail(p: dict, etat_prec, sauvegardes):
+    exiger_papier(p)
+    etat0, origine, erreurs = restaurer_etat(copy.deepcopy(etat_prec), copy.deepcopy(sauvegardes or []))
+    if etat0 is None:
+        raise ErreurEtat(erreurs)
+    incoherences = controle_coherence(p, etat0)
+    if incoherences:
+        raise ErreurEtat(incoherences)
+    return etat0, origine
+
+
+def enregistrer(p: dict, etat_prec, collecte: dict, proposition, sauvegardes=None) -> dict:
+    """Valide la proposition par le code ; si elle est valide, la retient dans l'état (elle compte alors dans les
+    limites du portefeuille et sera exécutée, en simulation, à l'ouverture suivante). L'état doit être à jour."""
+    etat0, origine = _etat_de_travail(p, etat_prec, sauvegardes)
+    val = valider_proposition(proposition, etat0, contexte_depuis_collecte(collecte, p), p, series_depuis_collecte(collecte, p))
+    etat, rec = copy.deepcopy(etat0), None
+    if val["valide"]:
+        rec = enregistrer_proposition(etat, val, p)
+        etat["run_seq"] += 1
+        sceller(etat)
+    modifie = rec is not None or origine != "COURANT"
+    return {"validation": val, "enregistree": rec, "origine_etat": origine, "etat": etat if rec else etat0,
+            "etat_modifie": modifie, "sauvegardes": [etat0] if modifie else list(sauvegardes or [])[:1]}
+
+
+def appliquer_decision(etat: dict, p: dict, dec: dict) -> list:
+    """Applique en place une décision humaine datée. ValueError (motif lisible) si elle est refusée ; chaque contrôle
+    précède la modification, l'état n'est donc jamais laissé à moitié modifié. Renvoie les effets, en clair."""
+    t = dec.get("type")
+    if t not in TYPES_DECISION:
+        raise ValueError(f"type : {', '.join(TYPES_DECISION)}")
+    try:
+        date = _date(dec.get("date"))
+    except (ValueError, TypeError):
+        raise ValueError("date : AAAA-MM-JJ attendu")
+    motif = str(dec.get("motif") or "").strip()
+    effets = []
+    if t in ("VERSEMENT", "RETRAIT"):
+        m = _flottant(dec.get("montant"))
+        if m is None or m <= 0:
+            raise ValueError("montant : nombre positif attendu (en euros)")
+        ajuster_capital(etat, m if t == "VERSEMENT" else -m)
+        _revue(etat, date, t, f"{m:.2f} EUR" + (f" : {motif}" if motif else ""))
+        effets.append(("versement" if t == "VERSEMENT" else "retrait") + f" de {m:.2f} EUR (plus haut ajusté du même montant)")
+    elif t == "LEVER_GEL":
+        lever_gel(etat, date, motif)
+        effets.append("gel levé : le plus haut repart de la valeur actuelle")
+    elif t == "LEVER_SUSPENSION":
+        lever_suspension(etat, date, motif)
+        effets.append("jambe discrétionnaire reprise : le plancher se compte depuis le R cumulé actuel")
+    elif t == "LEVER_ARRET":
+        lever_arret(etat, date, motif)
+        effets.append("arrêt levé : les critères se comptent depuis cette date")
+    elif t == "VIOLATION":
+        code = str(dec.get("code") or "").strip()
+        if not code:
+            raise ValueError("code : identifiant de la contrainte non respectée requis")
+        enregistrer_violation(etat, date, code, str(dec.get("detail") or ""))
+        effets.append(f"violation {code} enregistrée")
+        if maj_garde_fous(etat, p, date)["arret"]:
+            effets.append("ARRÊT de la poche : " + " ; ".join(etat["arret"]["motifs"]))
+    elif t == "ABANDON_PROPOSITION":
+        pid = str(dec.get("id") or "")
+        if pid not in etat["propositions"]:
+            raise ValueError(f"proposition {pid or '?'} : non trouvée parmi les propositions en attente")
+        if not motif:
+            raise ValueError("motif requis")
+        cle = etat["propositions"][pid]["cle"]
+        del etat["propositions"][pid]
+        _revue(etat, date, t, f"{pid} ({cle}) : {motif}")
+        effets.append(f"proposition {pid} ({cle}) abandonnée : retirer l'ordre d'achat s'il a été placé")
+    elif t == "SORTIE_PLANIFIEE":
+        pid, raison = str(dec.get("id") or ""), str(dec.get("raison") or "DECISION_UTILISATEUR")
+        if pid not in etat["positions"]:
+            raise ValueError(f"position {pid or '?'} : non trouvée parmi les positions ouvertes")
+        if raison not in RAISONS_SORTIE:
+            raise ValueError(f"raison : {', '.join(RAISONS_SORTIE)}")
+        if etat["positions"][pid]["ordre_sortie"]:
+            raise ValueError(f"position {pid} : une sortie est déjà planifiée")
+        if not motif:
+            raise ValueError("motif requis : une sortie hors plan est une décision justifiée")
+        etat["positions"][pid] = planifier_sortie(etat["positions"][pid], raison, date)
+        _revue(etat, date, t, f"{pid} ({raison}) : {motif}")
+        effets.append(f"sortie de {etat['positions'][pid]['cle']} planifiée ({raison}) : vente à la prochaine ouverture")
+    for pid, cle, raison in annuler_propositions_freinees(etat):
+        effets.append(f"proposition {pid} ({cle}) annulée : {_motif('ANNULEE_FREIN_' + raison)}")
+    return effets
+
+
+def decider(p: dict, etat_prec, dec: dict, sauvegardes=None) -> dict:
+    """Décision humaine sur une copie de l'état : refusée (ValueError), l'état d'origine reste intact."""
+    etat0, origine = _etat_de_travail(p, etat_prec, sauvegardes)
+    etat = copy.deepcopy(etat0)
+    effets = appliquer_decision(etat, p, dec)
+    etat["run_seq"] += 1
+    sceller(etat)
+    return {"decision": dec, "effets": effets, "origine_etat": origine, "etat": etat, "etat_modifie": True, "sauvegardes": [etat0]}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 13. Auto-test et ligne de commande
+# ════════════════════════════════════════════════════════════════════════════
 
 def selftest() -> dict:
     """Vecteurs de contrôle : un écart signale un fichier corrompu ou mal recopié."""
@@ -1479,6 +2318,16 @@ def selftest() -> dict:
                motif is None and e["journal"][0]["R_net"] == -1.0585 and e["positions"] == {}
                and abs(e["capital"]["cash"] - (10000 - 52.925)) < 1e-6))
     ok.append(("empreinte canonique", coeur().empreinte({"b": 1, "a": [1, 2]}) == coeur().empreinte(json.loads('{"a":[1,2],"b":1}'))))
+    # Phase 2. Résultats −1, 2, 1,5, 1,5... : n = 4, somme 1,5, somme des carrés 6,25 → variance (6,25 − 4 × 0,375²) / 3.
+    k = kpi({"n": 4, "gagnants": 2, "perdants": 2, "somme_r": 1.5, "somme_r2": 6.25, "gains_r": 3.0, "pertes_r": 1.5})
+    ok.append(("erreur-type de l'espérance", k["esperance_r"] == 0.375 and abs(k["erreur_type_r"] - 0.6884) < 1e-3))
+    # Dietz : 1 000 → 1 210 avec 100 versés en cours de période : (1 210 − 1 000 − 100) / (1 000 + 50) ; indice +5 %.
+    rp, ri = chainer_points([{"eq": 1000.0, "verse": 0.0, "idx": 100.0}, {"eq": 1210.0, "verse": 100.0, "idx": 105.0}])
+    ok.append(("rendement pondéré du temps (Dietz modifié)", abs(rp - 110 / 1050) < 1e-12 and abs(ri - 0.05) < 1e-12))
+    m1 = determiner_mode({"derniere_seance": "2026-12-02"}, dt.date(2026, 12, 4))
+    ok.append(("rattrapage de deux séances", m1["mode"] == "RATTRAPAGE" and m1["seances_a_traiter"] == ["2026-12-03", "2026-12-04"]))
+    ok.append(("séance déjà traitée : contrôle", determiner_mode({"derniere_seance": "2026-12-04"}, dt.date(2026, 12, 4))["mode"] == "CONTROLE"))
+    ok.append(("première exécution : une séance", determiner_mode({"derniere_seance": None}, dt.date(2026, 12, 4))["seances_a_traiter"] == ["2026-12-04"]))
     return {"ok": all(x for _, x in ok), "controles": ok, "version": VERSION}
 
 
@@ -1545,6 +2394,8 @@ def _arguments(argv):
     diagnostic(a)
     a = sp.add_parser("etat-initial")
     commun(a, etat=False)
+    a.add_argument("--seance", help="démarrage à la clôture de cette séance (AAAA-MM-JJ) ; sans elle, la première exécution "
+                                    "ne traite que sa séance cible")
     a.add_argument("--sortie", required=True)
     a = sp.add_parser("verifier-etat")
     a.add_argument("--etat", required=True)
@@ -1558,7 +2409,86 @@ def _arguments(argv):
     a.add_argument("--collecte", required=True)
     a.add_argument("--proposition", required=True)
     a.add_argument("--sortie", required=True)
+    a = sp.add_parser("enregistrer-proposition")
+    commun(a)
+    a.add_argument("--sauvegardes", help="liste des états précédents (N−1), utilisée si l'état courant est illisible")
+    a.add_argument("--collecte", required=True)
+    a.add_argument("--proposition", required=True)
+    a.add_argument("--sortie", required=True)
+    a = sp.add_parser("evaluer")
+    commun(a)
+    a.add_argument("--sauvegardes", help="liste des états précédents (N−1), utilisée si l'état courant est illisible")
+    a.add_argument("--collecte", required=True)
+    a.add_argument("--sortie", required=True)
+    a = sp.add_parser("decision")
+    commun(a)
+    a.add_argument("--sauvegardes", help="liste des états précédents (N−1), utilisée si l'état courant est illisible")
+    a.add_argument("--type", required=True, choices=TYPES_DECISION)
+    a.add_argument("--date", required=True, help="date de la décision (AAAA-MM-JJ)")
+    a.add_argument("--montant", help="euros (VERSEMENT, RETRAIT)")
+    a.add_argument("--motif", help="obligatoire pour une levée de frein, un abandon ou une sortie planifiée")
+    a.add_argument("--id", help="proposition (ABANDON_PROPOSITION) ou position (SORTIE_PLANIFIEE)")
+    a.add_argument("--code", help="contrainte non respectée (VIOLATION)")
+    a.add_argument("--detail", help="précision (VIOLATION)")
+    a.add_argument("--raison", help="SORTIE_PLANIFIEE : " + ", ".join(RAISONS_SORTIE))
+    a.add_argument("--sortie", required=True)
     return ap.parse_args(argv)
+
+
+def _ecrire_etat(dossier: str, res: dict) -> None:
+    """État et sauvegardes en ASCII pur (voir texte_journal du cœur), toujours écrits : le dossier de sortie est complet."""
+    os.makedirs(dossier, exist_ok=True)
+    coeur()._ecrire_journal(os.path.join(dossier, "etat_poche.json"), res["etat"])
+    coeur()._ecrire_journal(os.path.join(dossier, "sauvegardes_poche.json"), res["sauvegardes"])
+
+
+def _commande_evaluer(x, p) -> int:
+    collecte = _lire(x.collecte)
+    res = evaluer(p, _lire(x.etat), collecte, _lire(x.sauvegardes) or [])
+    _ecrire_etat(x.sortie, res)
+    _sortie_json(x.sortie, "resultat_poche.json", {k: v for k, v in res.items() if k not in ("etat", "sauvegardes", "scan")})
+    _sortie_json(x.sortie, "notifications_poche.json", composer_notifications(res))
+    _sortie_json(x.sortie, "kpi.json", res["indicateurs"])
+    _sortie_json(x.sortie, "ordres.json", res["ordres"])
+    if res["scan"] is not None:
+        _sortie_json(x.sortie, "scan.json", res["scan"])
+    with open(os.path.join(x.sortie, "rapport_poche.md"), "w", encoding="utf-8") as f:
+        f.write(rapport(p, res) + "\n")
+    m, e = res["mode"], res["etat"]
+    print(json.dumps({"mode": m["mode"], "seance": m["seance_cible"], "seances_traitees": res["seances_traitees"],
+                      "evenements_crees": len(res["evenements_crees"]), "a_envoyer": len(res["a_envoyer"]),
+                      "positions": len(e["positions"]), "propositions": len(e["propositions"]),
+                      "candidats": (res["scan"] or {}).get("a_recouper", []), "etat_modifie": res["etat_modifie"],
+                      "origine_etat": res["origine_etat"], "run_seq": e["run_seq"], "empreinte_etat": e["empreinte"]},
+                     ensure_ascii=False))
+    return 6 if m["mode"].startswith("BLOQUE") else 0
+
+
+def _commande_enregistrer(x, p) -> int:
+    res = enregistrer(p, _lire(x.etat), _lire(x.collecte), _lire(x.proposition), _lire(x.sauvegardes) or [])
+    val = res["validation"]
+    _sortie_json(x.sortie, "validation.json", val)
+    if res["etat_modifie"]:
+        _ecrire_etat(x.sortie, res)
+    print(json.dumps({"valide": val["valide"], "enregistree": res["enregistree"] is not None, "id": val["id"],
+                      "rejets": [z["code"] for z in val["rejets"]], "avertissements": [z["code"] for z in val["avertissements"]],
+                      "etat_modifie": res["etat_modifie"], "empreinte_etat": res["etat"]["empreinte"]}, ensure_ascii=False))
+    return 0 if val["valide"] else 1
+
+
+def _commande_decision(x, p) -> int:
+    dec = {"type": x.type, "date": x.date, "montant": x.montant, "motif": x.motif, "id": x.id, "code": x.code,
+           "detail": x.detail, "raison": x.raison}
+    try:
+        res = decider(p, _lire(x.etat), dec, _lire(x.sauvegardes) or [])
+    except ValueError as e:
+        print(json.dumps({"refus": str(e)}, ensure_ascii=False))
+        return 1
+    _ecrire_etat(x.sortie, res)
+    _sortie_json(x.sortie, "decision.json", {"decision": dec, "effets": res["effets"], "origine_etat": res["origine_etat"]})
+    print(json.dumps({"effets": res["effets"], "run_seq": res["etat"]["run_seq"], "empreinte_etat": res["etat"]["empreinte"]},
+                     ensure_ascii=False))
+    return 0
 
 
 def _executer(x) -> int:
@@ -1584,11 +2514,17 @@ def _executer(x) -> int:
         return 0 if r["ok"] else 1
     if x.cmd == "etat-initial":
         p, _ = _preparer(x, avec_etat=False)
-        e = etat_vide(p)
+        e = etat_vide(p, x.seance)
         os.makedirs(x.sortie, exist_ok=True)
         coeur()._ecrire_journal(os.path.join(x.sortie, "etat_poche.json"), e)
-        print(json.dumps({"empreinte_etat": e["empreinte"], "capital": e["capital"]["cash"]}, ensure_ascii=False))
+        print(json.dumps({"empreinte_etat": e["empreinte"], "capital": e["capital"]["cash"],
+                          "derniere_seance": e["derniere_seance"]}, ensure_ascii=False))
         return 0
+    if x.cmd in ("evaluer", "enregistrer-proposition", "decision"):
+        # L'état est vérifié par la fonction métier : un état illisible bascule sur la sauvegarde N−1 (origine_etat).
+        p, _ = _preparer(x, avec_etat=False)
+        return {"evaluer": _commande_evaluer, "enregistrer-proposition": _commande_enregistrer,
+                "decision": _commande_decision}[x.cmd](x, p)
     p, etat = _preparer(x)
     collecte = _lire(x.collecte)
     if x.cmd == "scan":
@@ -1613,6 +2549,12 @@ def main(argv=None) -> int:
     except ErreurCoeur as e:
         print(json.dumps({"erreur": str(e)}, ensure_ascii=False))
         return 3
+    except ErreurEtat as e:
+        print(json.dumps({"erreur": "état refusé", "details": e.erreurs}, ensure_ascii=False))
+        return 4
+    except ErreurParams as e:
+        print(json.dumps({"erreur": str(e)}, ensure_ascii=False))
+        return 2
     except (ValueError, OSError) as e:      # JSON illisible, fichier absent, horodatage manquant ou mal formé
         print(json.dumps({"erreur": f"entrée illisible ou invalide : {e}"}, ensure_ascii=False))
         return 5
