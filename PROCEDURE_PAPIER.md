@@ -2,7 +2,7 @@
 
 Ce document fixe comment se déroulent les 8 à 12 semaines de **papier** qui suivent le rétro-test (`poche_retrotest.py`) et précèdent tout palier réel. Il ne contient **aucune donnée personnelle** : capital, univers, seuils et dates vivent dans les paramètres privés et dans les notes privées de l'utilisateur, jamais dans ce dépôt.
 
-Tout ce qui suit est une **simulation**. Ni le code ni l'agent ne passent d'ordre ; le mode `reel` est refusé par `poche_offensive.py` tant que la Phase 5 n'existe pas.
+Tout ce qui suit est une **simulation**. Ni le code ni l'agent ne passent d'ordre. Le passage au réel (Phase 5) est décrit dans [`PROCEDURE_REEL.md`](PROCEDURE_REEL.md) : le code le verrouille (dont 40 séances scannées au moins en papier), et il reste une décision de l'utilisateur.
 
 ## 1. Ce que le papier mesure, et ce qu'il ne mesure pas
 
@@ -74,7 +74,7 @@ En plus, pour le papier seulement :
 3. **La fréquence, comparée au rétro-test** : trades par mois au rétro-test (rapport, `trades_hors_echantillon` et nombre de séances) contre trades par mois observés. Un écart d'ordre de grandeur signale une collecte ou un processus qui diffère de ce qui a été testé.
 4. **Le P&L, à titre d'information** : avec son erreur-type. Tant que |t| < 2, son signe n'est pas établi, et à ce stade il ne le sera pas.
 
-La décision appartient à l'utilisateur : (a) passer au palier réel (Phase 5), seulement sur un **accord explicite** de sa part, après vérification que la confirmation des exécutions réelles existe ; (b) refaire un papier avec une version corrigée ; (c) abandonner. Un papier n'est jamais une « validation » de l'idée.
+La décision appartient à l'utilisateur : (a) passer au palier réel (Phase 5, [`PROCEDURE_REEL.md`](PROCEDURE_REEL.md)), seulement sur un **accord explicite** de sa part et par la commande `passage-reel`, dont les verrous (40 séances scannées au moins, porte du papier, rétro-test non rejeté et calculé avec les fichiers qui tournent, décision écrite) s'ajoutent à cette décision sans la remplacer ; (b) refaire un papier avec une version corrigée ; (c) abandonner. Un papier n'est jamais une « validation » de l'idée.
 
 ## 8. Journal d'essais (privé)
 

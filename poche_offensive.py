@@ -3051,6 +3051,12 @@ def composer_notifications(res: dict) -> list:
     return out
 
 
+def _titres_du_plan(x: dict) -> int:
+    """Titres que le plan garde pour une position de `ordres_actifs` en mode réel : les titres détenus moins ceux dont la vente est
+    déjà signalée. Zéro : tout est à vendre, il n'y a plus ni stop à poser ni objectif à placer, seule la vente à confirmer compte."""
+    return x["unites"] - sum(s["unites"] for s in x["a_confirmer"])
+
+
 def _rapport_reel(res: dict) -> dict:
     """Parties du rapport propres au mode réel (texte produit par le code) : alertes, positions (titres confirmés, stop requis et stop
     natif), ce que le moteur attend de l'utilisateur, ordres à avoir en place, bilan d'exécution, palier et plafond."""
@@ -3090,9 +3096,13 @@ def _rapport_reel(res: dict) -> dict:
         a_conf.append(f"- VENTE {v['cle']} ({v['id']}) : {v['raison']}, {v['unites']} titre(s), prix attendu {fe(v['prix_attendu'])}, signalée le "
                       f"{fd(v['depuis'], False)}. CONFIRMER_VENTE avec le prix et les frais réels, ou SORTIE_NON_EXECUTEE.")
     for x in P:
-        if x["unites"] and x["stop_natif"] is None:
+        # Un stop se pose ou se relève pour les titres que le plan garde ; ceux dont la vente est signalée n'en ont plus besoin
+        # (même règle que les alertes de stop natif d'indicateurs_reel et les évènements STOP_NATIF_ABSENT / STOP_A_RELEVER).
+        if _titres_du_plan(x) < 1:
+            continue
+        if x["stop_natif"] is None:
             a_conf.append(f"- STOP {x['cle']} ({x['id']}) : aucun stop natif confirmé ; poser l'ordre à {fe(x['stop'])} puis CONFIRMER_STOP.")
-        elif x["stop_natif"] is not None and x["stop_natif"] < x["stop"] * (1 - TOLERANCE_PRIX_PCT):
+        elif x["stop_natif"] < x["stop"] * (1 - TOLERANCE_PRIX_PCT):
             a_conf.append(f"- STOP {x['cle']} ({x['id']}) : stop natif à {fe(x['stop_natif'])}, stop requis {fe(x['stop'])} ; relever puis CONFIRMER_STOP.")
     if len(a_conf) == 1:
         a_conf.append("Rien à confirmer.")
@@ -3101,6 +3111,8 @@ def _rapport_reel(res: dict) -> dict:
         ordres_en_place.append(f"- ACHAT {a['cle']} ({a['jambe']}) : {a['unites']} titre(s), limite {fe(a['limite'])} (référence {fe(a['reference'])}), "
                                f"valable du {fd(a['a_partir_du'], False)} au {fd(a['jusqu_au'], False)} ; dès l'exécution : stop {fe(a['stop_a_poser'])}")
     for x in P:
+        if _titres_du_plan(x) < 1:
+            continue                                      # tout est signalé à la vente : « À confirmer » le dit, aucun ordre n'est à garder
         s = f"- {x['cle']} : {x['unites']} titre(s) détenu(s), stop natif à {fe(x['stop'])}"
         if x["tp1"]:
             s += f" ; vente de {x['tp1']['unites']} titre(s) à {fe(x['tp1']['prix'])} (TP1)"

@@ -24,14 +24,16 @@ python3 -I moteur_v3.py controle-bloc --fichier sortie/etat.json --h <h>  # cont
 - Une seule sauvegarde (N−1). Un état antérieur à rc5 est converti au chargement, sans être invalidé.
 - `executer` refuse des paramètres dont l'empreinte diffère de celle annoncée par le prompt.
 
-## Poche offensive (prototype, phases 1 à 4 : simulation seulement)
+## Poche offensive (phases 1 à 4 : simulation ; phase 5 : machinerie du réel, verrouillée)
 
-`poche_offensive.py` est la brique de calcul d'une poche satellite **offensive** : long seul, sans levier ni dérivés, 2 à 12 semaines, décisions sur clôtures quotidiennes. Comme le reste du dépôt, elle ne passe aucun ordre. Le mode `reel` est refusé tant que la confirmation des exécutions réelles (Phase 5) n'existe pas : tout ce qui est décrit ici est une **simulation**.
+`poche_offensive.py` est la brique de calcul d'une poche satellite **offensive** : long seul, sans levier ni dérivés, 2 à 12 semaines, décisions sur clôtures quotidiennes. Comme le reste du dépôt, elle ne passe aucun ordre. Des phases 1 à 4, tout est une **simulation** (mode `papier`). La phase 5 ajoute la machinerie du mode `reel`, qui **ne passe toujours aucun ordre** : l'utilisateur les passe chez le courtier et les **confirme** au moteur ; le mode ne s'active que par une commande explicite (`passage-reel`) qui vérifie des verrous, après une décision écrite de l'utilisateur. Procédure : [`PROCEDURE_REEL.md`](PROCEDURE_REEL.md).
 
 `moteur_v3.py` n'est pas modifié. La poche le charge **par son chemin**, après vérification de son empreinte SHA-256 : `python3 -I` n'ajoute pas le dossier du script à `sys.path`, un `import moteur_v3` y échouerait. Calendriers, empreintes et recoupement des clôtures (deux sources) sont réutilisés, pas copiés.
 
 ```sh
 python3 -I poche_offensive.py selftest
+python3 -I poche_offensive.py empreinte-document --fichier document.json [--empreinte-coeur <sha256 de moteur_v3.py>]
+python3 -I poche_offensive.py passage-reel --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat-papier etat_papier_final.json --retrotest rapport_retrotest.json --seance AAAA-MM-JJ --sortie sortie_reel
 python3 -I poche_offensive.py etat-initial --params params.json --empreinte-params <empreinte du prompt> --empreinte-coeur <sha256 de moteur_v3.py> [--seance AAAA-MM-JJ] --sortie sortie
 python3 -I poche_offensive.py scan --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json --collecte collecte.json --sortie sortie
 python3 -I poche_offensive.py valider-proposition --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json --collecte collecte.json --proposition proposition.json --sortie sortie
@@ -41,6 +43,7 @@ python3 -I poche_offensive.py gabarit-contre-passe --params params.json --emprei
 python3 -I poche_offensive.py enregistrer-proposition --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json [--sauvegardes sortie/sauvegardes_poche.json] --collecte collecte.json --dossier dossier.json --contre-passe contre_passe.json --sortie sortie
 python3 -I poche_offensive.py evaluer --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json [--sauvegardes sortie/sauvegardes_poche.json] --collecte collecte.json --sortie sortie
 python3 -I poche_offensive.py decision --params params.json --empreinte-params <…> --empreinte-coeur <…> --etat sortie/etat_poche.json --type VERSEMENT --date AAAA-MM-JJ --montant 500 --motif "…" --sortie sortie
+python3 -I poche_offensive.py decision … --type CONFIRMER_ACHAT --id <proposition> --unites <n> --prix <prix> --frais <frais> [--stop-natif <niveau>] --date AAAA-MM-JJ     # réel seulement
 ```
 
 ### Phase 1 : le validateur
@@ -101,6 +104,18 @@ python3 -I poche_retrotest.py walk-forward --params params.json --empreinte-para
 - **Codes de sortie** : 0 le rétro-test est allé au bout (le verdict est dans la sortie, `REJETEE` comprise), 1 autotest en échec, 2 paramètres, grille ou arguments refusés, 3 cœur ou poche refusés (empreinte), 5 fichier d'entrée illisible ou sortie impossible à écrire, 6 données inutilisables.
 - **Papier** : 8 à 12 semaines, dont la porte de passage porte sur le **processus**, non sur le P&L. Voir [`PROCEDURE_PAPIER.md`](PROCEDURE_PAPIER.md).
 
+### Phase 5 : le mode réel (machinerie ; activation verrouillée)
+
+La phase 5 construit la machinerie, la procédure et les tests du réel. **Elle n'active rien** : le mode `reel` n'existe que si l'utilisateur lance `passage-reel` après avoir écrit sa décision, et le code ne le fait jamais seul. Le palier 1, ses seuils et son calendrier restent à la décision de l'utilisateur. Le détail opérationnel est dans [`PROCEDURE_REEL.md`](PROCEDURE_REEL.md).
+
+- **Aucun ordre, aucune exécution simulée.** Le moteur ne connaît que ce que l'utilisateur confirme, avec le prix et les frais réels : `CONFIRMER_ACHAT`, `CONFIRMER_VENTE`, `CONFIRMER_STOP`, `SORTIE_NON_EXECUTEE`. Une proposition retenue est **rappelée** (`ENTREE_A_CONFIRMER`) pendant sa fenêtre ; une sortie décidée par les règles (stop, objectif, sortie planifiée ou au temps) devient une **sortie à confirmer**, rappelée à chaque séance. La position suit le plan ; les titres valorisés sont ceux que l'utilisateur détient. Un ordre exécuté et non confirmé est **invisible** pour le moteur : c'est la limite centrale du réel.
+- **Écarts au plan comptés.** Le prix d'exécution contre la limite d'achat, les titres contre le plan, le stop natif contre le stop requis, une sortie signalée et non exécutée, l'absence de stop natif confirmé : chacun est une **violation** (`EXEC_AU_DESSUS_LIMITE`, `EXEC_TAILLE_HORS_PLAN`, `STOP_NATIF_SOUS_LE_PLAN`, `SORTIE_NON_APPLIQUEE`, `STOP_NATIF_ABSENT`) ; deux dans le mois civil arrêtent la poche. Un stop natif en retard sur un stop relevé n'est qu'une **alerte**. L'écart de prix à l'exécution se mesure en R (positif : défavorable).
+- **Verrous d'activation** (`passage-reel`, un code de refus chacun) : paramètres valides, état papier intègre désigné par empreinte, au moins 40 séances scannées, porte du papier remplie, rétro-test désigné par empreinte, non rejeté, sur données réelles et calculé avec les fichiers qui tournent, séance de départ valide ; le passage n'écrase jamais un `etat_poche.json` existant (`DESTINATION_OCCUPEE` : dossier de sortie neuf). Il crée un état réel **plat** (aucune position papier convertie). `etat-initial` refuse le mode `reel` : il n'y a pas d'autre chemin.
+- **Paliers.** Risque par trade au plus de 0,50 %, 0,75 % puis 1,00 % de la poche (valeurs codées). `kpi.json` et le rapport portent la **mesure** du palier suivant (30 trades clos, espérance nette positive, aucune violation, drawdown du palier sous le seuil de demi-risque, poche au moins égale à l'indice, freins normaux, aucune confirmation en attente) ; **une mesure, jamais une décision** : `PASSER_PALIER` est une décision écrite, refusée tant que la mesure n'est pas remplie, après laquelle les paramètres doivent suivre (sinon la poche est refusée). Un `VERSEMENT` est refusé au-dessus du **plafond** déclaré de la poche.
+- **Schéma d'état.** Le réel est un document à part (0.4.0, section `reel` : origine du passage, palier, écarts d'exécution, pistes d'audit des confirmations) ; l'état papier reste en 0.3.0, inchangé. Les deux versions ne se mélangent pas : un état d'un autre mode est refusé.
+- **Rapport, notifications, ordres.** En réel, le rapport dit en tête que le programme ne passe aucun ordre, liste les positions détenues et ce qui attend une confirmation, l'exécution réelle, le palier ; `ordres.json` porte les ordres à avoir en place (stops natifs inclus) et ce qui est à confirmer. Les textes sont produits par le code, comme en papier.
+- Codes de sortie de `passage-reel` : 0 passage accompli, 1 refus (lire `passage_reel.json`), 2 paramètres, 3 empreinte du cœur, 5 fichier illisible.
+
 ### Ce que ces phases ne prouvent pas
 
 Aucune espérance positive n'est établie : la simulation exécute toujours à l'ouverture (pas de remplissage partiel, pas de glissement au-delà du spread modélisé), et l'avantage d'une stratégie ne se juge pas avant plusieurs dizaines de trades. La jambe discrétionnaire ne se teste pas statistiquement ; son garde-fou est le plancher de R. La collecte des séries et la boucle de recherche de l'agent viennent ensuite.
@@ -119,10 +134,18 @@ La Phase 4 ne prouve pas non plus :
 - **le filtre des résultats** sans calendrier des publications (mode `--resultats-ignores`), **ni le recoupement des clôtures** (simulé avec deux sources identiques) ;
 - **la jambe discrétionnaire et l'agent**. Les fenêtres soldant leurs positions à leur dernière clôture, un suiveur de tendance y est pénalisé.
 
+La Phase 5 ne prouve pas non plus :
+
+- **que le réel marchera** : aucun verdict sur des données réelles n'est produit ici. Un verrou rempli atteste des papiers (un papier abouti, un rétro-test non rejeté, une décision écrite), jamais une espérance ; à 30 trades, l'erreur-type de l'espérance est de l'ordre de 0,27 R ;
+- **que les confirmations sont exactes** : le moteur n'a ni relevé de courtier ni accès à un compte ; il ne voit pas un ordre exécuté et non confirmé, ni un trade hors proposition (à déclarer par `VIOLATION`). Le plafond de la poche est déclaré par l'utilisateur, le code ne le vérifie pas ;
+- **que ses seuils sont les bons** : les trois risques par palier, les écarts comptés comme violations, les 40 séances de papier minimales, la tolérance de prix de 0,1 %, les 30 trades d'un palier et la règle du stop natif absent sont des **choix de conception** proposés, codés pour ne pas bouger en route, à relire et à assumer par l'utilisateur avant tout passage ;
+- **le coût réel** : les dividendes, la fiscalité, le change, la liquidité et l'impact de marché sont hors du modèle.
+
 Aucun verdict sur des données de marché n'est produit par ce dépôt : il ne contient aucune donnée. Les tests de la poche sont **synthétiques** (graines fixes, aucune donnée personnelle), publics, et passent sur Python 3.10 à 3.13 :
 
 ```sh
 python3 -B -m unittest test_poche_offensive
+python3 -B -m unittest test_poche_reel             # environ quinze secondes
 python3 -B -m unittest test_poche_retrotest        # environ deux minutes
 ```
 

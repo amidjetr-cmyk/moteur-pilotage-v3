@@ -2,7 +2,7 @@
 
 Ce document fixe ce que l'agent (le modèle qui cherche, rédige et relit) doit remettre, et ce que `poche_offensive.py` (le code qui calcule, contrôle et enregistre) en fait. Il ne contient **aucune donnée personnelle** : capital, univers, seuils et mandat vivent dans les paramètres privés de la tâche planifiée, jamais dans ce dépôt.
 
-Tout ce qui suit est une **simulation**. Ni l'agent ni le code ne passent d'ordre : les ordres sont passés par l'utilisateur, chez le courtier.
+Ni l'agent ni le code ne passent d'ordre, ni en simulation (papier) ni en réel : les ordres sont passés par l'utilisateur, chez le courtier. Ce contrat vaut pour les deux modes ; ce que le réel ajoute (confirmations, stops natifs, paliers) est décrit dans [`PROCEDURE_REEL.md`](PROCEDURE_REEL.md) et résumé au § 10.
 
 ## 1. Principes
 
@@ -185,7 +185,7 @@ L'agent, de son côté : ne colle jamais le contenu brut d'une page dans une con
 | invalidation valide | part des dossiers soumis sans `INVALIDATION_MANQUANTE`, avec au moins un dossier | 100 % |
 | signaux | signaux `LONG_OK` journalisés | au moins 20 |
 
-`porte.ok` est une **mesure**, pas une décision : c'est l'utilisateur qui juge si le passage à la Phase 5 (premier palier réel) s'ouvre, une fois le papier terminé. Le déroulé du papier (préconditions, revue hebdomadaire, critères d'arrêt, bilan) est dans [`PROCEDURE_PAPIER.md`](PROCEDURE_PAPIER.md). Les compteurs ne sont jamais purgés ; seuls les 60 derniers signaux et les 60 dernières tentatives sont gardés en détail.
+`porte.ok` est une **mesure**, pas une décision : c'est l'utilisateur qui juge si le passage au réel (Phase 5, premier palier) s'ouvre, une fois le papier terminé. Le code ajoute ses propres verrous à ce passage (au moins 40 séances scannées, rétro-test non rejeté et calculé avec les fichiers qui tournent, décision écrite par l'utilisateur : `PROCEDURE_REEL.md`, § 3) ; aucun ne remplace la décision. Le déroulé du papier (préconditions, revue hebdomadaire, critères d'arrêt, bilan) est dans [`PROCEDURE_PAPIER.md`](PROCEDURE_PAPIER.md). Les compteurs ne sont jamais purgés ; seuls les 60 derniers signaux et les 60 dernières tentatives sont gardés en détail.
 
 ## 9. Ce que le code vérifie et ce qu'il ne vérifie pas
 
@@ -199,3 +199,14 @@ L'agent, de son côté : ne colle jamais le contenu brut d'une page dans une con
 - qu'un signal manqué un jour sans exécution aurait été vu : un rattrapage ne reconstitue pas les signaux des séances manquées (seule la séance cible est journalisée).
 
 En cas de doute sur un point de ce contrat, la réponse est la même que pour un fait introuvable : ne rien proposer.
+
+## 10. Mode réel (Phase 5)
+
+Le déroulé du § 2 est le même en mode réel ; seul ce que devient une proposition retenue change : personne ne l'exécute. Le moteur la rappelle (`ENTREE_A_CONFIRMER`) tant que sa fenêtre est ouverte, puis attend que **l'utilisateur** confirme ce qu'il a réellement acheté, vendu ou posé chez le courtier (`PROCEDURE_REEL.md`, § 5). L'agent :
+
+- **ne confirme jamais une exécution** (`CONFIRMER_ACHAT`, `CONFIRMER_VENTE`, `CONFIRMER_STOP`, `SORTIE_NON_EXECUTEE`) : le moteur doit ne connaître que ce que l'utilisateur affirme avoir fait ; une confirmation « raisonnable » écrite par l'agent serait un fait inventé ;
+- **ne déclare ni violation, ni levée de frein, ni passage de palier**, ne lance **jamais** `passage-reel`, n'écrit **jamais** le bloc `reel` des paramètres (palier, plafond, décision écrite) : ce sont des décisions de l'utilisateur ;
+- diffuse les rappels du code (« à confirmer », « stop natif à poser ou à relever ») **tels quels**, sans les interpréter : il n'écrit pas « l'achat a dû être exécuté » ;
+- en cas de doute sur ce qui a été exécuté, **n'affirme rien** : le rapport liste ce qui attend une confirmation, l'utilisateur répond.
+
+Le journal de processus (§ 8) continue de compter en mode réel ; la porte du papier, elle, n'a de rôle qu'avant le passage et n'est plus affichée dans le rapport réel. Les mesures propres au réel (écarts d'exécution, stops natifs, plafond, palier) sont dans `kpi.json`, section `reel`.
