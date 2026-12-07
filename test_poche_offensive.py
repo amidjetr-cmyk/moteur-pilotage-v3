@@ -5013,8 +5013,8 @@ class TestRapportDuProcessus(unittest.TestCase):
                         "par le validateur 0, bloqués par la contre-passe 0)",
                         "- Dossiers avec une invalidation valide : n.d. · la contre-passe a changé la décision dans 0 cas sur 0 · "
                         "faits relus en désaccord ou non relus : 0 sur 0",
-                        "- Critères d'entrée en Phase 4 : 0 violation(s) (0 exigée) ✓ · invalidations valides n.d. (100 % exigés) ✗ · "
-                        "signaux 2/20 ✗ → non remplis."):
+                        "- Porte du papier (avant la Phase 5) : 0 violation(s) (0 exigée) ✓ · invalidations valides n.d. (100 % exigés) ✗ · "
+                        "signaux 2/20 ✗ → non remplie."):
             self.assertIn(attendu, t)
 
     def test_bloc_processus_avec_mesures(self):
@@ -5024,11 +5024,11 @@ class TestRapportDuProcessus(unittest.TestCase):
                         "par le validateur 2, bloqués par la contre-passe 1)",
                         f"- Dossiers avec une invalidation valide : {C.fmt_pct(1.0, 0)} · la contre-passe a changé la décision dans 1 cas sur 5 · "
                         "faits relus en désaccord ou non relus : 3 sur 12",
-                        f"invalidations valides {C.fmt_pct(1.0, 0)} (100 % exigés) ✓ · signaux 25/20 ✓ → remplis (l'entrée en Phase 4 reste votre décision)."):
+                        f"invalidations valides {C.fmt_pct(1.0, 0)} (100 % exigés) ✓ · signaux 25/20 ✓ → remplie (le passage à la Phase 5 reste votre décision)."):
             self.assertIn(attendu, t)
         t = self.rapport(signaux=25, dossiers=10, sans_invalidation=1)
         self.assertIn(f"invalidations valides {C.fmt_pct(0.9, 0)} (100 % exigés) ✗", t)
-        self.assertIn("→ non remplis.", t)
+        self.assertIn("→ non remplie.", t)
 
     def test_faits_a_documenter_et_faits_refuses(self):
         t = self.rapport(collecte(faits={}))
@@ -5386,7 +5386,7 @@ class TestCommandesPhase3(_AideCommandes, unittest.TestCase):
         noms = [n for n, _ in r["controles"]]
         self.assertTrue(r["ok"], [n for n, v in r["controles"] if not v])
         for attendu in ("lien : https accepté, http et adresse IP refusés", "fait sourcé : 14 jours acceptés, 15 refusés",
-                        "contre-passe : liée à son dossier par l'empreinte", "critères Phase 4 : 19 signaux ne suffisent pas"):
+                        "contre-passe : liée à son dossier par l'empreinte", "porte du papier : 19 signaux ne suffisent pas"):
             self.assertIn(attendu, noms)
         self.assertGreaterEqual(len(noms), 30)
 

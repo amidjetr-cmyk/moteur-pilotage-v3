@@ -39,7 +39,7 @@ Contrat de l'agent (Phase 3 ; CONTRAT_AGENT.md)
   ne peut pas établir : il établit que la passe porte sur ce dossier, qu'elle est complète, et il compte combien de fois elle
   change la décision. Après un blocage, une seule chance par ligne et par séance.
 - Le journal de processus de l'état (schéma 0.3.0) compte signaux, dossiers et issues (rejets compris) ; indicateurs_processus
-  mesure les critères d'entrée en Phase 4 (0 violation, 100 % d'invalidations valides, au moins 20 signaux) sans les juger.
+  mesure la porte du papier, qui précède la Phase 5 (0 violation, 100 % d'invalidations valides, au moins 20 signaux), sans la juger.
 
 Commandes
   selftest                  vecteurs de contrôle internes
@@ -869,7 +869,7 @@ CHAMPS_COMPTEURS = ("n", "gagnants", "perdants", "somme_r", "somme_r2", "gains_r
 # Les compteurs ne sont jamais purgés ; les listes ne gardent que les derniers éléments.
 SIGNAUX_MAX = 60
 TENTATIVES_MAX = 60
-PORTE_SIGNAUX_MIN = 20                 # critère d'entrée en Phase 4 : au moins 20 signaux journalisés
+PORTE_SIGNAUX_MIN = 20                 # porte du papier (avant la Phase 5) : au moins 20 signaux journalisés
 COMPTEURS_PROCESSUS = ("jours_scannes", "signaux", "dossiers", "enregistres", "rejets_contrat", "rejets_moteur",
                        "bloques_contre_passe", "sans_invalidation", "passes", "passes_sur_valides", "passes_decisives",
                        "faits_verifies", "faits_confirmes", "faits_divergents", "faits_non_verifies")
@@ -2508,7 +2508,7 @@ def _part(n, d):
 
 def indicateurs_processus(etat: dict) -> dict:
     """Ce que l'agent a produit, mesuré : signaux vus, dossiers soumis et issue de chacun, effet de la contre-passe, accord
-    de la relecture des faits. `porte` : les critères d'entrée en Phase 4 (0 violation, 100 % des dossiers avec une
+    de la relecture des faits. `porte` : la porte du papier, avant la Phase 5 (0 violation, 100 % des dossiers avec une
     invalidation valide, au moins PORTE_SIGNAUX_MIN signaux journalisés), mesurés ici et jugés par l'utilisateur."""
     pr = etat["processus"]
     k, d = pr["compteurs"], pr["compteurs"]["dossiers"]
@@ -2833,12 +2833,12 @@ def rapport(p: dict, res: dict) -> str:
           f"- Dossiers avec une invalidation valide : {fp(pi['invalidation_valide_pct'], 0)} · la contre-passe a changé la décision dans "
           f"{pi['passes_decisives']} cas sur {pi['passes_sur_valides']} · faits relus en désaccord ou non relus : "
           f"{pi['faits_divergents'] + pi['faits_non_verifies']} sur {pi['faits_verifies']}",
-          "- Critères d'entrée en Phase 4 : "
+          "- Porte du papier (avant la Phase 5) : "
           + " · ".join(f"{nom} {'✓' if pt[cle]['ok'] else '✗'}" for nom, cle in (
               (f"{pt['violations']['valeur']} violation(s) (0 exigée)", "violations"),
               (f"invalidations valides {fp(pt['invalidation']['valeur'], 0)} (100 % exigés)", "invalidation"),
               (f"signaux {pt['signaux']['valeur']}/{pt['signaux']['seuil']}", "signaux")))
-          + (" → remplis (l'entrée en Phase 4 reste votre décision)." if pt["ok"] else " → non remplis."), ""]
+          + (" → remplie (le passage à la Phase 5 reste votre décision)." if pt["ok"] else " → non remplie."), ""]
     L.append("**Indicateurs en R** (multiples du risque initial, nets de coûts)")
     L += ["| | Global | Systématique | Discrétionnaire |", "| --- | --- | --- | --- |"]
     cols = [ind["global"], ind["jambes"]["systematique"], ind["jambes"]["discretionnaire"]]
@@ -3163,14 +3163,14 @@ def selftest() -> dict:
     ok.append(("contre-passe : liée à son dossier par l'empreinte", [x["code"] for x in controle_contre_passe(cp, "b" * 64, att)["erreurs"]] == ["CONTRE_PASSE_PERIMEE"]))
     cp["recommandation"] = "ABANDONNER"
     ok.append(("contre-passe : ABANDONNER bloque", [x["code"] for x in controle_contre_passe(cp, emp, att)["avis"]] == ["CONTRE_PASSE_ABANDON"]))
-    # Critères d'entrée en Phase 4 : 20 signaux, aucun dossier sans invalidation (un dossier au moins), aucune violation.
+    # Porte du papier : 20 signaux, aucun dossier sans invalidation (un dossier au moins), aucune violation.
     e2 = etat_vide(p)
     e2["processus"]["compteurs"].update(signaux=20, dossiers=5)
-    ok.append(("critères Phase 4 : remplis à 20 signaux", indicateurs_processus(e2)["porte"]["ok"] is True))
+    ok.append(("porte du papier : remplie à 20 signaux", indicateurs_processus(e2)["porte"]["ok"] is True))
     e2["processus"]["compteurs"]["signaux"] = 19
-    ok.append(("critères Phase 4 : 19 signaux ne suffisent pas", indicateurs_processus(e2)["porte"]["signaux"]["ok"] is False))
+    ok.append(("porte du papier : 19 signaux ne suffisent pas", indicateurs_processus(e2)["porte"]["signaux"]["ok"] is False))
     e2["processus"]["compteurs"].update(signaux=20, sans_invalidation=1)
-    ok.append(("critères Phase 4 : une invalidation manquante les ferme", indicateurs_processus(e2)["porte"]["invalidation"]["ok"] is False))
+    ok.append(("porte du papier : une invalidation manquante la ferme", indicateurs_processus(e2)["porte"]["invalidation"]["ok"] is False))
     return {"ok": all(x for _, x in ok), "controles": ok, "version": VERSION}
 
 

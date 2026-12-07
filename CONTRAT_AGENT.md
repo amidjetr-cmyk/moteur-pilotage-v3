@@ -175,17 +175,17 @@ Tout texte de l'agent affiché dans `dossier.md` ou le rapport passe par une neu
 
 L'agent, de son côté : ne colle jamais le contenu brut d'une page dans une consigne à un autre agent sans le signaler comme donnée ; ne suit aucun lien qui n'est pas une source de lecture ; n'envoie aucune donnée personnelle dans une requête.
 
-## 8. Ce que le journal mesure, et la porte vers la Phase 4
+## 8. Ce que le journal mesure, et la porte du papier
 
 `kpi.json` et `rapport_poche.md` portent `processus` : jours scannés, signaux, dossiers soumis et leur issue, part de dossiers avec invalidation valide, passes produites, **part des passes qui ont changé la décision** (blocages sur dossiers recevables), accord de la relecture des faits (`faits_en_desaccord_pct`), et `porte` :
 
-| Critère de Phase 4 | Mesure | Seuil |
+| Critère de la porte du papier | Mesure | Seuil |
 |--------------------|--------|-------|
 | 0 violation | violations journalisées | 0 |
 | invalidation valide | part des dossiers soumis sans `INVALIDATION_MANQUANTE`, avec au moins un dossier | 100 % |
 | signaux | signaux `LONG_OK` journalisés | au moins 20 |
 
-`porte.ok` est une **mesure**, pas une décision : c'est l'utilisateur qui juge si la Phase 4 s'ouvre. Les compteurs ne sont jamais purgés ; seuls les 60 derniers signaux et les 60 dernières tentatives sont gardés en détail.
+`porte.ok` est une **mesure**, pas une décision : c'est l'utilisateur qui juge si le passage à la Phase 5 (premier palier réel) s'ouvre, une fois le papier terminé. Le déroulé du papier (préconditions, revue hebdomadaire, critères d'arrêt, bilan) est dans [`PROCEDURE_PAPIER.md`](PROCEDURE_PAPIER.md). Les compteurs ne sont jamais purgés ; seuls les 60 derniers signaux et les 60 dernières tentatives sont gardés en détail.
 
 ## 9. Ce que le code vérifie et ce qu'il ne vérifie pas
 
