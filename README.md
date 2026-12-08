@@ -134,6 +134,18 @@ python3 -I poche_collecte.py collecter --params params.json --empreinte-params <
 - **Codes de sortie** : 0 ; 1 autotest en échec ; 2 paramètres ou options refusés ; 3 empreinte du cœur ou de la poche refusée ; 5 fichier illisible ou sortie impossible à écrire ; 6 rien d'utilisable (indice ou séries du jour absents : les fichiers, diagnostic compris, sont tout de même écrits).
 - **À lire par qui l'exploite** : ce sont des sources non officielles, aux formats susceptibles de changer sans préavis, et leurs conditions d'usage sont à lire avant de planifier la collecte.
 
+### Essai n°2 : `poche_rotation.py` (rotation mensuelle, un seul passage)
+
+Le rétro-test n°1 (cassure à stops ATR) a été **rejeté** : espérance brute proche de zéro, les frais ont fait le négatif. L'essai n°2 teste une autre hypothèse,
+écrite avant le code : une rotation mensuelle par force relative (score sur 6 mois hors le dernier mois, quatre lignes, sortie au rang 8, filtre de l'indice sous
+sa moyenne à 200 jours) passe peu d'ordres et subit donc moins de frais. Aucun paramètre n'est réglé, aucune grille.
+
+- `python3 -I poche_rotation.py selftest` · `version` · `executer --params … --empreinte-params … --donnees … --sortie …` (refuse d'écraser un rapport : un seul passage).
+- Barre fixée d'avance : espérance nette par trade positive, rendement supérieur à celui de l'indice à exposition égale, positive à frais doublés, plus de la moitié
+  des quatre fenêtres positives, au moins 40 trades. Sinon `REJETEE` (éliminatoire) ou `NON_CONCLUANT`. Jamais « validée ».
+- Les paramètres (l'univers) et les données restent hors du dépôt ; le rapport porte les empreintes du code, des paramètres et des données.
+- Les données 2017-2026 sont déjà vues pour l'essai n°1 : un succès ne vaudrait que très peu, un échec suffit à écarter l'idée.
+
 ### Ce que ces phases ne prouvent pas
 
 Aucune espérance positive n'est établie : la simulation exécute toujours à l'ouverture (pas de remplissage partiel, pas de glissement au-delà du spread modélisé), et l'avantage d'une stratégie ne se juge pas avant plusieurs dizaines de trades. La jambe discrétionnaire ne se teste pas statistiquement ; son garde-fou est le plancher de R. La collecte quotidienne est décrite plus haut (`poche_collecte.py`) ; la boucle de recherche de l'agent reste à la charge de la tâche planifiée.
@@ -172,6 +184,7 @@ python3 -B -m unittest test_poche_offensive
 python3 -B -m unittest test_poche_reel             # environ quinze secondes
 python3 -B -m unittest test_poche_retrotest        # environ deux minutes
 python3 -B -m unittest test_poche_collecte         # quelques secondes ; aucun accès réseau
+python3 -B -m unittest test_poche_rotation         # moins d'une seconde ; données synthétiques
 ```
 
 ## Ce qu'il ne faut pas publier
