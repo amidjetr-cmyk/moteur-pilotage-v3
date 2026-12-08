@@ -116,9 +116,27 @@ La phase 5 construit la machinerie, la procédure et les tests du réel. **Elle 
 - **Rapport, notifications, ordres.** En réel, le rapport dit en tête que le programme ne passe aucun ordre, liste les positions détenues et ce qui attend une confirmation, l'exécution réelle, le palier ; `ordres.json` porte les ordres à avoir en place (stops natifs inclus) et ce qui est à confirmer. Les textes sont produits par le code, comme en papier.
 - Codes de sortie de `passage-reel` : 0 passage accompli, 1 refus (lire `passage_reel.json`), 2 paramètres, 3 empreinte du cœur, 5 fichier illisible.
 
+### Collecte quotidienne : `poche_collecte.py`
+
+Produit le `collecte.json` que les commandes ci-dessus consomment, à partir de deux sources publiques et gratuites, sans clé ni compte : l'API « chart » de Yahoo (séries journalières ajustées des splits) et la page de cotation publique du courtier (seconde source de la clôture). Il se charge comme les autres (`python3 -I`, empreintes vérifiées) et réutilise par leur chemin le cœur et la poche, dont il ne copie ni le calendrier ni la règle de recoupement.
+
+```sh
+python3 -I poche_collecte.py selftest
+python3 -I poche_collecte.py version
+python3 -I poche_collecte.py collecter --params params.json --empreinte-params <…> --empreinte-coeur <…> [--empreinte-poche <…>] --sortie sortie_collecte [--maintenant AAAA-MM-JJThh:mm:ssZ] [--cache dossier] [--pause 3] [--attente-429 90] [--historique-jours 800]
+```
+
+- **Sorties** : `collecte.json` (une ligne : `run`, `series`, `observations`, et `faits` vide, que l'agent complète) et `collecte_diagnostic.json` (par ligne : état de chaque source, incidents comptés, écart des deux clôtures, qualité de la clôture selon la règle du cœur). La séance cible est la dernière séance close avant l'instant donné.
+- **Clôture manquante.** Yahoo sert la barre de la dernière séance avec `close: null` pendant des heures. Elle n'est complétée que si **tout** est réuni : ouverture, plus haut et plus bas présents ; cotation de Yahoo datée de la séance et postérieure à la fin de l'enchère de clôture (clôture + 5 minutes) ; cotation comprise dans la barre ; page du courtier qui confirme (marqueur « (c) », date de la séance, écart d'au plus 0,05 %). Sinon la barre est écartée, la série s'arrête la veille et le moteur bloque la ligne (`SERIE_PERIMEE`) : l'échec va vers le refus de décider. Après l'ouverture suivante, la cotation de Yahoo change de jour : collecter entre la clôture (plus quelques minutes) et l'ouverture suivante.
+- **Écartées, avec incident compté** : barres d'un jour férié aux prix plats et au volume nul (artefact connu de Yahoo), barres incomplètes anciennes, dates doubles divergentes. **Ignorées** : barres postérieures à la séance cible. Les lectures vérifient symbole, devise (EUR) et place (Paris) ; pour la page du courtier, l'accord du cours affiché avec le cours structuré et le mnémonique : sinon la ligne est refusée (`ILLISIBLE`), jamais devinée.
+- **Politesse** : 3 secondes par défaut entre deux requêtes (à ne pas réduire en production), une seule reprise après un refus de débit (HTTP 429), après une longue attente, abandon d'un site après trois refus ; ni rotation d'adresse ni en-tête trompeur. Seuls les hôtes de la liste, en https, sont ouverts ; une redirection hors hôte est refusée ; les réponses sont bornées en taille. Les adresses ne contiennent que des symboles de valeurs : rien de personnel.
+- **Reprise** : `--cache` désigne un dossier où les réponses de moins d'une heure sont relues au lieu d'être redemandées, pour reprendre une collecte interrompue sans solliciter de nouveau les sites ; il ne sert pas à rejouer la collecte du lendemain.
+- **Codes de sortie** : 0 ; 1 autotest en échec ; 2 paramètres ou options refusés ; 3 empreinte du cœur ou de la poche refusée ; 5 fichier illisible ou sortie impossible à écrire ; 6 rien d'utilisable (indice ou séries du jour absents : les fichiers, diagnostic compris, sont tout de même écrits).
+- **À lire par qui l'exploite** : ce sont des sources non officielles, aux formats susceptibles de changer sans préavis, et leurs conditions d'usage sont à lire avant de planifier la collecte.
+
 ### Ce que ces phases ne prouvent pas
 
-Aucune espérance positive n'est établie : la simulation exécute toujours à l'ouverture (pas de remplissage partiel, pas de glissement au-delà du spread modélisé), et l'avantage d'une stratégie ne se juge pas avant plusieurs dizaines de trades. La jambe discrétionnaire ne se teste pas statistiquement ; son garde-fou est le plancher de R. La collecte des séries et la boucle de recherche de l'agent viennent ensuite.
+Aucune espérance positive n'est établie : la simulation exécute toujours à l'ouverture (pas de remplissage partiel, pas de glissement au-delà du spread modélisé), et l'avantage d'une stratégie ne se juge pas avant plusieurs dizaines de trades. La jambe discrétionnaire ne se teste pas statistiquement ; son garde-fou est le plancher de R. La collecte quotidienne est décrite plus haut (`poche_collecte.py`) ; la boucle de recherche de l'agent reste à la charge de la tâche planifiée.
 
 La Phase 3 ne prouve pas non plus que :
 
@@ -141,12 +159,19 @@ La Phase 5 ne prouve pas non plus :
 - **que ses seuils sont les bons** : les trois risques par palier, les écarts comptés comme violations, les 40 séances de papier minimales, la tolérance de prix de 0,1 %, les 30 trades d'un palier et la règle du stop natif absent sont des **choix de conception** proposés, codés pour ne pas bouger en route, à relire et à assumer par l'utilisateur avant tout passage ;
 - **le coût réel** : les dividendes, la fiscalité, le change, la liquidité et l'impact de marché sont hors du modèle.
 
+La collecte ne prouve pas non plus :
+
+- **qu'un cours est juste** : deux sites qui s'accordent ne sont pas deux sources indépendantes de la vérité (ils peuvent reprendre le même flux). Le recoupement attrape une erreur de lecture ou une page périmée, pas une erreur à la source ;
+- **que les formats tiendront** : les lecteurs sont éprouvés sur des réponses synthétiques et sur des pages réelles relevées à l'écriture (non versionnées ici) ; aucun test de ce dépôt n'interroge les sites. Un format qui change doit produire une ligne refusée, jamais une valeur devinée ;
+- **qu'une collecte a eu lieu** : seul le diagnostic du jour le dit. Sans collecte du jour, l'état n'avance pas.
+
 Aucun verdict sur des données de marché n'est produit par ce dépôt : il ne contient aucune donnée. Les tests de la poche sont **synthétiques** (graines fixes, aucune donnée personnelle), publics, et passent sur Python 3.10 à 3.13 :
 
 ```sh
 python3 -B -m unittest test_poche_offensive
 python3 -B -m unittest test_poche_reel             # environ quinze secondes
 python3 -B -m unittest test_poche_retrotest        # environ deux minutes
+python3 -B -m unittest test_poche_collecte         # quelques secondes ; aucun accès réseau
 ```
 
 ## Ce qu'il ne faut pas publier

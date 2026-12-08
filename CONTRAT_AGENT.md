@@ -18,8 +18,8 @@ Ni l'agent ni le code ne passent d'ordre, ni en simulation (papier) ni en réel 
 
 | # | Étape | Commande ou acteur | Sortie |
 |---|-------|--------------------|--------|
-| 0 | Outils épinglés | Télécharger `moteur_v3.py` et `poche_offensive.py` **à un commit** (jamais une branche), vérifier leur SHA-256, puis `python3 -I poche_offensive.py selftest` | `ok` ou arrêt |
-| 1 | Collecte | Séries ajustées des splits, clôtures recoupées par deux sources, **faits sourcés** des lignes à documenter (§ 3) | `collecte.json` |
+| 0 | Outils épinglés | Télécharger `moteur_v3.py`, `poche_offensive.py` et `poche_collecte.py` **à un commit** (jamais une branche), vérifier leur SHA-256, puis `python3 -I poche_offensive.py selftest` et `python3 -I poche_collecte.py selftest` | `ok` ou arrêt |
+| 1 | Collecte | `python3 -I poche_collecte.py collecter $C --sortie .` : séries ajustées des splits et clôtures recoupées par deux sources (voir le README). Puis l'agent complète la clé `faits` des lignes à documenter (§ 3) | `collecte.json`, `collecte_diagnostic.json` |
 | 2 | Contrôle des faits | `python3 -I poche_offensive.py verifier-faits $C --collecte collecte.json --sortie sortie/faits` | `faits.json`, `a_documenter` |
 | 3 | Exécution quotidienne | `python3 -I poche_offensive.py evaluer $C --etat sortie/etat_poche.json [--sauvegardes sortie/sauvegardes_poche.json] --collecte collecte.json --sortie sortie` | état, `scan.json`, rapport, notifications ; **les signaux du jour sont journalisés** |
 | 4 | Recherche | Pour chaque ligne `a_recouper` (jambe systématique) ou idée hors filtres (jambe discrétionnaire) : lire les sources, retenir au plus 8 faits | notes de l'agent (non conservées) |
@@ -33,6 +33,7 @@ Ni l'agent ni le code ne passent d'ordre, ni en simulation (papier) ni en réel 
 
 Règles de déroulé :
 
+- À l'étape 1, l'agent n'ajoute que la clé `faits`. Il ne modifie ni une série ni une observation et ne remplace jamais une clôture manquante par une valeur trouvée ailleurs : une donnée manquante reste manquante, et le moteur refuse ce qui manque (`DONNEE_BLOQUANTE`, `NO_TRADE`). Une collecte qui sort en code 6 n'interrompt pas le déroulé : les fichiers sont écrits, le moteur décide. C'est une procédure imposée à l'agent, pas une propriété que le code peut établir.
 - Les étapes 4 à 10 ne se font que sur un **état à jour** (étape 3 faite sur la séance du jour) : sinon le moteur refuse (`ETAT_NON_A_JOUR`).
 - Les étapes 6 et 9 n'écrivent jamais l'état ; seules `evaluer`, `enregistrer-proposition` et `decision` l'écrivent.
 - Les textes envoyés à l'utilisateur sont **ceux du code** (`rapport_poche.md`, `dossier.md`, `notification_proposition.json`). L'agent n'y ajoute aucun commentaire libre, ne reformule pas, ne complète pas.
