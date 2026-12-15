@@ -37,7 +37,7 @@ import statistics
 import sys
 from zoneinfo import ZoneInfo
 
-VERSION = "3.0.0-rc10"
+VERSION = "3.0.0-rc11"
 SCHEMA_ETAT = "etat-pilotage-v3"
 VERSION_SCHEMA_ETAT = "3.1.0"      # 3.1 : booléen envoye, plus d'archives ni de performance (3.0 lu et converti)
 SCHEMA_PARAMS = "params-pilotage-v3"
@@ -51,6 +51,8 @@ UN_JOUR = dt.timedelta(days=1)
 # Paramètres génériques (aucune donnée personnelle) : scénarios, hypothèses de
 # stress provisoires (P-09) et contrôles. Le bloc privé du prompt peut les surcharger.
 DEFAUTS_PUBLICS = {
+ "regime": {"seuils": {"us10y_pb": 25, "brent_pct": 0.15, "vix_haut": 40, "vix_bas": 20}},
+ "liquidite": {"compte_courant": "COMPTE_COURANT"},
  "scenarios": [
   {
    "id": "S1",
@@ -1113,50 +1115,43 @@ def eval_tranches(rid, p, st, ctx):
     return r
 
 
-def eval_resultats(rid, p, st, ctx):
-    """R4, R6 — règles de publication (faits sourcés extraits par l'agent).
+def _publication_constatee(rid, p, st, faits, r) -> bool:
+    """Événement RESULTATS_PUBLIES, une seule fois, quand l'agent a constaté la publication."""
+    if faits.get("publie") and not st.get("publication_notifiee"):
+        r["evenements"].append({"type": "RESULTATS_PUBLIES", "detail": p["ligne"]})
+        r["publication_notifiee"] = True
+        return True
+    return False
 
-    « resultats » : critères connus à la publication ; cible fixée à la clôture de la
-    séance de réaction (aucun ordre avant).
-    « resultats_vente » : alerte dès qu'un critère est rempli ; les critères sont
-    surveillés avant comme après la publication.
-    Une règle ÉLIGIBLE n'est jamais renotifiée (V2 §6)."""
+
+def _resultats_commun(rid, p, st, ctx) -> tuple:
+    """Début commun de R4 et R6 : états terminaux, éligibilité en attente de décision, publication.
+    Renvoie (r, fini, jour, date_publication, faits) ; fini = vrai : r est le résultat final."""
     jour = lire_date(ctx["seance"])
     dpub = lire_date(p["date_publication"])
     etat = st.get("etat", "EN_ATTENTE")
     faits = (ctx.get("faits") or {}).get(rid, {})
     r = _res(rid, etat)
     if etat in ("EXPIREE", "CONSOMMEE"):
-        return r
+        return r, True, jour, dpub, faits
     if etat == "ELIGIBLE":
         r["cible"] = st.get("cible")
         r["notes"].append(f"éligible depuis le {fmt_date(st['depuis'], False) if st.get('depuis') else '?'} : en attente de ta décision")
+        return r, True, jour, dpub, faits
+    if jour >= dpub and not _publication_constatee(rid, p, st, faits, r) \
+            and not faits.get("publie") and not st.get("publication_notifiee"):
+        r["verifications"].append({"cle": [f"{rid}_publication"], "raison": "publication attendue non constatée"})
+    return r, False, jour, dpub, faits
+
+
+def eval_resultats(rid, p, st, ctx):
+    """R4 — résultats : critères connus à la publication ; cible fixée à la clôture de la
+    séance de réaction (aucun ordre avant). Une règle ÉLIGIBLE n'est jamais renotifiée (V2 §6)."""
+    r, fini, jour, dpub, faits = _resultats_commun(rid, p, st, ctx)
+    if fini:
         return r
     crit_brut = faits.get("criteres")          # None : non extraits ; {} : extraits, aucun rempli
     crit = crit_brut or {}
-    if jour >= dpub:
-        if faits.get("publie") and not st.get("publication_notifiee"):
-            r["evenements"].append({"type": "RESULTATS_PUBLIES", "detail": p["ligne"]})
-            r["publication_notifiee"] = True
-        elif not faits.get("publie") and not st.get("publication_notifiee"):
-            r["verifications"].append({"cle": [f"{rid}_publication"], "raison": "publication attendue non constatée"})
-    if p["type"] == "resultats_vente":
-        remplis = [c for c in p["criteres_vente"] if crit.get(c)]
-        if remplis:
-            r["etat"] = "ELIGIBLE"
-            r["evenements"].append({"type": "ELIGIBLE", "detail": "vente : " + ", ".join(remplis)})
-            r["action"] = p.get("action")
-            if p.get("interdiction_ordre_le") and jour <= lire_date(p["interdiction_ordre_le"]):
-                r["notes"].append(f"aucun ordre le {lire_date(p['interdiction_ordre_le']).strftime('%d/%m')} (V2)")
-            return r
-        r["etat"] = "EN_ATTENTE"
-        if jour < dpub:
-            r["notes"].append(f"publication le {fmt_date(dpub, False)} ; critères surveillés")
-        elif (faits.get("publie") or st.get("publication_notifiee")) and crit.get("arr_guide_sous_10pct") is None:
-            r["verifications"].append({"cle": [f"{rid}_criteres"], "raison": "critère guidé non extrait"})
-        elif crit.get("arr_guide_sous_10pct") is False:
-            r["notes"].append("critère guidé non rempli ; autres critères toujours surveillés")
-        return r
     dreac = lire_date(p.get("seance_reaction")) or seance_suivante(dpub)
     if jour < dpub:
         r["etat"] = "EN_ATTENTE"
@@ -1186,6 +1181,31 @@ def eval_resultats(rid, p, st, ctx):
     return r
 
 
+def eval_resultats_vente(rid, p, st, ctx):
+    """R6 — alerte de vente dès qu'un critère est rempli ; les critères sont surveillés
+    avant comme après la publication. Une règle ÉLIGIBLE n'est jamais renotifiée (V2 §6)."""
+    r, fini, jour, dpub, faits = _resultats_commun(rid, p, st, ctx)
+    if fini:
+        return r
+    crit = faits.get("criteres") or {}
+    remplis = [c for c in p["criteres_vente"] if crit.get(c)]
+    if remplis:
+        r["etat"] = "ELIGIBLE"
+        r["evenements"].append({"type": "ELIGIBLE", "detail": "vente : " + ", ".join(remplis)})
+        r["action"] = p.get("action")
+        if p.get("interdiction_ordre_le") and jour <= lire_date(p["interdiction_ordre_le"]):
+            r["notes"].append(f"aucun ordre le {lire_date(p['interdiction_ordre_le']).strftime('%d/%m')} (V2)")
+        return r
+    r["etat"] = "EN_ATTENTE"
+    if jour < dpub:
+        r["notes"].append(f"publication le {fmt_date(dpub, False)} ; critères surveillés")
+    elif (faits.get("publie") or st.get("publication_notifiee")) and crit.get("arr_guide_sous_10pct") is None:
+        r["verifications"].append({"cle": [f"{rid}_criteres"], "raison": "critère guidé non extrait"})
+    elif crit.get("arr_guide_sous_10pct") is False:
+        r["notes"].append("critère guidé non rempli ; autres critères toujours surveillés")
+    return r
+
+
 def eval_resultats_sans_regle(rid, p, st, ctx):
     """R5 — signaler la publication ; aucune action sans règle validée."""
     jour = lire_date(ctx["seance"])
@@ -1193,9 +1213,7 @@ def eval_resultats_sans_regle(rid, p, st, ctx):
     r = _res(rid, st.get("etat", "EN_ATTENTE"))
     if jour < lire_date(p["date_publication"]):
         r["notes"].append(f"publication le {fmt_date(p['date_publication'], False)} ; aucun ordre avant")
-    if jour >= lire_date(p["date_publication"]) and faits.get("publie") and not st.get("publication_notifiee"):
-        r["evenements"].append({"type": "RESULTATS_PUBLIES", "detail": p["ligne"]})
-        r["publication_notifiee"] = True
+    if jour >= lire_date(p["date_publication"]) and _publication_constatee(rid, p, st, faits, r):
         r["notes"].append("proposer une règle conditionnelle chiffrée (non validée, sans action)")
     return r
 
@@ -1408,7 +1426,7 @@ def eval_plafond_consolide(rid, p, st, ctx):
 
 
 EVALUATEURS = {"seuil_poids": eval_seuil_poids, "tranches_drawdown": eval_tranches, "plafond_consolide": eval_plafond_consolide,
-               "resultats": eval_resultats, "resultats_vente": eval_resultats,
+               "resultats": eval_resultats, "resultats_vente": eval_resultats_vente,
                "resultats_sans_regle": eval_resultats_sans_regle, "renfort": eval_renfort,
                "sortie": eval_sortie, "plafonds": eval_plafonds, "interdiction": eval_interdiction,
                "rappels": eval_rappels}
@@ -1966,7 +1984,7 @@ def diagnostic_complet(fin: dict, params: dict, expos: dict) -> dict:
         s.pop("par_ligne", None)
     liq = params.get("liquidite", {})
     ldds = sum(float(l["valeur_eur"]) for l in lignes if l.get("type") == "livret")
-    cc = sum(float(l["valeur_eur"]) for l in fin["lignes"] if l.get("id") == "COMPTE_COURANT")
+    cc = sum(float(l["valeur_eur"]) for l in fin["lignes"] if l.get("id") == liq["compte_courant"])
     out["liquidite"] = liquidites_mobilisables(ldds, cc, liq.get("matelas_cible", 0.0), liq.get("reserve_fiscale", 0.0),
                                                liq.get("besoins_court_terme", 0.0), liq.get("compte_courant_dans_matelas", False))
     out["liquidite"]["mois_de_depenses"] = ldds / liq["depenses_mensuelles"] if liq.get("depenses_mensuelles") else None
@@ -2276,8 +2294,7 @@ def _regime_du_jour(params, etat0, valid, seance) -> tuple:
         reg_cour[k] = v.get("valeur") if v.get("qualite") not in ("MANQUANTE", "REJETEE", "DIVERGENTE", "DOUTEUSE") else None
     reg_cour["date"] = seance
     reg_prec = (etat0.get("regime") or {}).get("dernier")
-    reg = rupture_regime(reg_cour, reg_prec, params.get("regime", {}).get("seuils", {
-        "us10y_pb": 25, "brent_pct": 0.15, "vix_haut": 40, "vix_bas": 20}))
+    reg = rupture_regime(reg_cour, reg_prec, params["regime"]["seuils"])
     reg.update({"courant": reg_cour, "precedent": reg_prec, "eurusd": (valid.get("EURUSD") or {}).get("valeur")})
     return reg, reg_cour
 

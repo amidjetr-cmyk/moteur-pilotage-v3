@@ -10,7 +10,7 @@
    "seance_comptee": "2026-12-14"
   },
   "derniere_seance_officielle": "2026-12-14",
-  "empreinte": "2faffa8d4c0059bdd1ab8f4de5ae14f5aa184cda889138562d65f2b75561cbea",
+  "empreinte": "b8f75e4ca207b025e9978b973193be8985215c03257625928e3808d0f21adf0d",
   "evenements": [
    {
     "cree_le": "2026-12-15T03:00:00+00:00",
@@ -32,7 +32,7 @@
     "mode": "OFFICIEL",
     "run_id": "test",
     "seance": "2026-12-14",
-    "version_moteur": "3.0.0-rc10"
+    "version_moteur": "3.0.0-rc11"
    }
   ],
   "marche": {
@@ -971,6 +971,6 @@
    }
   },
   "verifications_requises": [],
-  "version_moteur": "3.0.0-rc10"
+  "version_moteur": "3.0.0-rc11"
  }
 }

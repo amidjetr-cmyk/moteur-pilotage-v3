@@ -310,6 +310,18 @@ class Tranches(unittest.TestCase):
         self.assertEqual([t["montant_effectif"] for t in r["tranches"]], [500.0, 500.0])
 
 
+class ParametresParDefaut(unittest.TestCase):
+    def test_seuils_de_regime_par_defaut_et_surcharge(self):
+        self.assertEqual(m.charger_params({})["regime"]["seuils"]["us10y_pb"], 25)
+        p = m.charger_params({"regime": {"seuils": {"us10y_pb": 10, "brent_pct": 0.1, "vix_haut": 30, "vix_bas": 15}}})
+        self.assertEqual(p["regime"]["seuils"]["us10y_pb"], 10)
+
+    def test_compte_courant_configurable(self):
+        self.assertEqual(m.charger_params({})["liquidite"]["compte_courant"], "COMPTE_COURANT")
+        p = m.charger_params({"liquidite": {"matelas_cible": 1000.0, "compte_courant": "CC_PRINCIPAL"}})
+        self.assertEqual((p["liquidite"]["compte_courant"], p["liquidite"]["matelas_cible"]), ("CC_PRINCIPAL", 1000.0))
+
+
 class Resultats(unittest.TestCase):
     P = {"type": "resultats", "ligne": "ACME", "date_publication": "2026-12-10", "seance_reaction": "2026-12-11",
          "criteres_deceleration": ["decel"], "rebond_seuil": 0.05,
@@ -336,10 +348,26 @@ class Resultats(unittest.TestCase):
     def test_vente(self):
         p = {"type": "resultats_vente", "ligne": "ACME", "date_publication": "2026-12-10",
              "criteres_vente": ["c1", "c2"], "action": "vendre"}
-        r = m.eval_resultats("R6", p, {}, ctx(faits={"R6": {"publie": True, "criteres": {"c2": True}}}))
-        self.assertEqual(r["etat"], "ELIGIBLE")
-        r = m.eval_resultats("R6", p, {}, ctx(faits={"R6": {"publie": True, "criteres": {}}}))
+        ev = m.EVALUATEURS[p["type"]]
+        r = ev("R6", p, {}, ctx(faits={"R6": {"publie": True, "criteres": {"c2": True}}}))
+        self.assertEqual((r["etat"], types_evts(r)), ("ELIGIBLE", ["RESULTATS_PUBLIES", "ELIGIBLE"]))
+        r = ev("R6", p, {}, ctx(faits={"R6": {"publie": True, "criteres": {}}}))
         self.assertEqual(r["etat"], "EN_ATTENTE")
+
+    def test_vente_deja_eligible_ni_renotifiee_ni_publication(self):
+        p = {"type": "resultats_vente", "ligne": "ACME", "date_publication": "2026-12-10", "criteres_vente": ["c1"]}
+        ev = m.EVALUATEURS[p["type"]]
+        r = ev("R6", p, {"etat": "ELIGIBLE", "depuis": "2026-12-11"}, ctx(faits={"R6": {"publie": True, "criteres": {"c1": True}}}))
+        self.assertEqual((r["etat"], types_evts(r)), ("ELIGIBLE", []))
+        r = ev("R6", p, {"etat": "CONSOMMEE"}, ctx(faits={"R6": {"publie": True, "criteres": {"c1": True}}}))
+        self.assertEqual((r["etat"], types_evts(r)), ("CONSOMMEE", []))
+
+    def test_publication_attendue_non_constatee(self):
+        p = dict(self.P, date_publication="2026-12-01", seance_reaction="2026-12-02")
+        r = m.eval_resultats("R4", p, {}, ctx(faits={}))
+        self.assertTrue(any("publication attendue" in v["raison"] for v in r["verifications"]))
+        r = m.eval_resultats("R4", p, {"publication_notifiee": True}, ctx(faits={}))
+        self.assertFalse(any("publication attendue" in v["raison"] for v in r["verifications"]))
 
     def test_sans_regle_notifie_une_fois(self):
         p = {"ligne": "ACME", "date_publication": "2026-12-10"}
