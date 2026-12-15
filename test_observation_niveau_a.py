@@ -154,12 +154,16 @@ class ContreEpreuve(unittest.TestCase):
         self.assertEqual(r["regles"]["R2"]["categorie"], "ABSTENTION")
 
 
+def bilan(couverts=(), fn=0, accords=2):
+    return {"accords": accords, "couvertures": len(couverts), "rids_couverts": list(couverts), "faux_negatifs": fn}
+
+
 class Bascule(unittest.TestCase):
     def test_cumuls_et_proposition(self):
         c = None
         for i in range(10):
-            jour = f"2026-12-{14 + i:02d}"
-            c, _ = oa.maj_cumuls(c, {"accords": 2, "couvertures": 1, "faux_negatifs": 0}, jour, "OFFICIEL")
+            c, _ = oa.maj_cumuls(c, bilan(["R1"] if i % 3 == 0 else []), f"2026-12-{14 + i:02d}", "OFFICIEL")
+        self.assertEqual(c["couvertures"], 4)
         b = oa.evaluer_bascule(c, CFG)
         self.assertEqual(b["verdict"], "BASCULE_PROPOSABLE")
         self.assertEqual(b["manquants"], [])
@@ -167,23 +171,117 @@ class Bascule(unittest.TestCase):
     def test_un_faux_negatif_bloque(self):
         c = None
         for i in range(10):
-            fn = 1 if i == 3 else 0
-            c, _ = oa.maj_cumuls(c, {"accords": 3, "couvertures": 1, "faux_negatifs": fn}, f"2026-12-{14 + i:02d}", "OFFICIEL")
+            c, _ = oa.maj_cumuls(c, bilan(["R1"] if i % 3 == 0 else [], fn=1 if i == 3 else 0),
+                                 f"2026-12-{14 + i:02d}", "OFFICIEL")
         b = oa.evaluer_bascule(c, CFG)
         self.assertEqual(b["verdict"], "OBSERVATION_EN_COURS")
-        self.assertIn("B5", b["manquants"])
-        self.assertIn("B2", b["manquants"])
+        self.assertEqual(b["manquants"], ["V3"])
 
     def test_insuffisant_au_depart(self):
         b = oa.evaluer_bascule(oa.cumuls_vides(), CFG)
         self.assertEqual(b["verdict"], "OBSERVATION_EN_COURS")
-        self.assertEqual(set(b["manquants"]), {"B1", "B2", "B3", "B4"})
+        self.assertEqual(set(b["manquants"]), {"V1", "V2"})
+
+    def test_une_panne_longue_vaut_une_couverture(self):
+        c = None
+        for i in range(10):
+            c, _ = oa.maj_cumuls(c, bilan(["R1", "R3"] if i % 2 else ["R8"]), f"2026-12-{14 + i:02d}", "OFFICIEL")
+        self.assertEqual(c["couvertures"], 1)
+        self.assertIn("V2", oa.evaluer_bascule(c, CFG)["manquants"])
 
     def test_relance_meme_seance(self):
         r1 = oa.observer(M, params(), etat(), resultat(), CFG)
         r2 = oa.observer(M, params(), etat(), resultat(), CFG, r1["cumuls"])
         self.assertFalse(r2["seance_nouvelle"])
         self.assertEqual(r2["cumuls"]["seances"], 1)
+
+    def test_ancien_bloc_de_cumuls_accepte(self):
+        ancien = {"schema": "cumuls-observation-a", "seances": 3, "accords": 4, "couvertures": 2, "faux_negatifs": 0,
+                  "serie_sans_faux_negatif": 3, "derniere_seance": "2026-12-11"}
+        c, nouveau = oa.maj_cumuls(ancien, bilan(), "2026-12-14", "OFFICIEL")
+        self.assertTrue(nouveau)
+        self.assertEqual(c["seances"], 4)
+        self.assertNotIn("serie_sans_faux_negatif", c)
+
+
+class NiveauB(unittest.TestCase):
+    def apres(self, valeur, ok):
+        e = etat()
+        e["marche"]["AAA"]["clotures"].append(cl(SEANCE, valeur, "VALIDE" if ok else "PROBABLE", ok))
+        return e
+
+    def test_alerte_a_confirmer_sur_cloture_probable(self):
+        r = oa.observer(M, params(), etat(), resultat(), CFG, etat_apres=self.apres(140.0, False))
+        self.assertEqual(r["b"]["R1"]["statut"], "ALERTE_A_CONFIRMER")
+        self.assertIn("ALERTE R1 À CONFIRMER", r["ligne_rapport"])
+
+    def test_cloture_valide_jugee_par_le_moteur(self):
+        r = oa.observer(M, params(), etat(), resultat(), CFG, etat_apres=self.apres(140.0, True))
+        self.assertEqual(r["b"]["R1"]["statut"], "SEUIL_ATTEINT_JUGE_PAR_LE_MOTEUR")
+        self.assertNotIn("ALERTE R1", r["ligne_rapport"])
+
+    def test_aucune_alerte_sans_depassement(self):
+        r = oa.observer(M, params(), etat(), resultat(), CFG, etat_apres=self.apres(100.0, False))
+        self.assertEqual(r["b"]["R1"]["statut"], "AUCUNE")
+
+
+class NiveauC(unittest.TestCase):
+    def reference(self):
+        p = params()
+        p["regles"]["R1"]["seuil"] = 0.038
+        p["regles"]["R3"]["tranches"] = [{"id": f"T{i}", "seuil": s} for i, s in enumerate((-0.15, -0.25, -0.35), 1)]
+        return p
+
+    def test_seuils_conformes(self):
+        self.assertTrue(oa.niveau_c(self.reference())["conforme"])
+
+    def test_seuil_modifie_signale(self):
+        p = self.reference()
+        p["regles"]["R8"]["ratio_max"] = 0.80
+        r = oa.observer(M, p, etat(), resultat(), CFG)
+        self.assertFalse(r["c"]["conforme"])
+        self.assertTrue(r["ligne_rapport"].startswith("ALERTE SEUIL MODIFIÉ"))
+
+    def test_regle_absente_signalee(self):
+        p = self.reference()
+        del p["regles"]["R7"]
+        self.assertIn("R7 absente des paramètres", oa.niveau_c(p)["ecarts"])
+
+
+class Calibration(unittest.TestCase):
+    """Épreuve de calibration : quand la marge vaut exactement k σ̂ √âge (le cas le plus défavorable où le niveau A
+    tient encore la règle), le franchissement réel avant la séance cible reste rare. C'est cette épreuve, et non
+    dix séances d'observation, qui valide k : dix séances calmes n'ont presque aucune chance de montrer une erreur."""
+
+    def taux(self, sigma, plancher, age, saut=(0.0, 0.0), n=20000):
+        import math
+        import random
+        rng = random.Random(7)
+        k, faux = CFG["k_sigma"], 0
+        for _ in range(n):
+            def r():
+                return rng.gauss(0, sigma) + (rng.gauss(0, saut[1]) if rng.random() < saut[0] else 0.0)
+            hist = [r() for _ in range(9)]
+            s = max(math.sqrt(sum(x * x for x in hist) / 9), plancher)
+            marge, x = k * s * math.sqrt(age), 0.0
+            for _ in range(age):
+                x += r()
+                if x <= -marge:
+                    faux += 1
+                    break
+        return faux / n
+
+    def test_diffusion(self):
+        for sigma, plancher in ((0.01, 0.008), (0.02, 0.02), (0.02, 0.008)):
+            for age in (3, 6):
+                self.assertLess(self.taux(sigma, plancher, age), 0.015, (sigma, plancher, age))
+
+    def test_sauts(self):
+        self.assertLess(self.taux(0.015, 0.02, 6, saut=(0.02, 0.06)), 0.015)
+
+    def test_dix_seances_ne_prouvent_rien(self):
+        # même à 1 % de faux négatifs par règle-séance, trois règles tenues sur dix séances le montrent moins d'une fois sur trois
+        self.assertLess(1 - (1 - 0.01) ** 30, 0.30)
 
 
 class LigneDeCommande(unittest.TestCase):

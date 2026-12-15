@@ -28,18 +28,23 @@ python3 -I moteur_v3.py controle-bloc --fichier sortie/etat.json --h <h>  # cont
 
 Les tests (`test_moteur_v3.py`) et les fichiers de rejeu utilisent des données réelles : ils restent privés.
 
-## Observation du niveau A (module à part, observation seule)
+## Observation des niveaux A, B et C (module à part, observation seule)
 
-`observation_niveau_a.py` s'exécute après `executer` et ne modifie ni le moteur (`moteur_v3.py` garde son SHA-256), ni l'état, ni les paramètres, ni les notifications. Il calcule, à côté, ce que donnerait le niveau A (mesure tenue par marge, qualité utilisable, ancienneté maximale par instrument, gardes de date expirées) et le compare à ce que le moteur strict a réellement fait.
+`observation_niveau_a.py` (le nom est resté) s'exécute après `executer` et ne modifie ni le moteur (`moteur_v3.py` garde son SHA-256), ni l'état, ni les paramètres, ni les notifications.
+
+- **A** : ce que donnerait une mesure tenue par marge (qualité utilisable, ancienneté maximale par instrument, gardes de date expirées), comparé à ce que le moteur strict a réellement fait.
+- **B** : R1 « à confirmer », c'est-à-dire une clôture d'Esquire PROBABLE qui porte le poids au seuil. Le repli de mesure de R3 et la réserve fiscale demandent des données que le module n'a pas : ils restent des décisions de l'utilisateur.
+- **C** : les seuils décidés (R1, R2, R3, R7, R8) n'ont pas bougé. Un écart est signalé, jamais corrigé. R11 et R14 ne sont pas contrôlés.
 
 ```sh
 python3 -I observation_niveau_a.py selftest
-python3 -I observation_niveau_a.py observer --moteur moteur_v3.py --params params.json --etat etat.json --resultat sortie/resultat.json [--cumuls cumuls.json] --sortie sortie
+python3 -I observation_niveau_a.py observer --moteur moteur_v3.py --params params.json --etat etat.json --etat-apres sortie/etat.json --resultat sortie/resultat.json [--cumuls cumuls.json] --sortie sortie
 ```
 
-- `etat.json` est l'état lu dans le journal AVANT l'exécution du moteur ; `cumuls.json` est le bloc de cumuls de l'onglet « Observation A » (absent à la première exécution).
-- Sorties : `sortie/observation_a.json` (détail par règle, ligne de rapport, ligne de journal, conditions de bascule) et `sortie/cumuls_a.json` (cumuls mis à jour, ASCII pur, même forme que l'état pour `contenu-bloc` et `controle-bloc`).
-- Catégories : COUVERTURE (moteur non évalué, niveau A tient la règle), ACCORD (moteur évalué, aucun franchissement), ABSTENTION, HORS_PERIMETRE, NON_COUVERT, FAUX_NEGATIF (tenue par marge alors que le moteur strict a franchi un seuil).
-- Conditions de bascule vers l'actif, toutes requises : 10 séances traitées ; 10 séances consécutives sans faux négatif ; 20 accords ; 3 couvertures réelles ; 0 faux négatif cumulé. Le module propose, il ne bascule jamais : la décision est celle de l'utilisateur.
+- `etat.json` est l'état lu dans le journal AVANT l'exécution du moteur ; `--etat-apres` (niveau B) est celui que le moteur vient d'écrire ; `cumuls.json` est le bloc de cumuls de l'onglet « Observation A » (absent à la première exécution).
+- Sorties : `sortie/observation_a.json` (détail par règle, B, C, ligne de rapport, ligne de journal, conditions de bascule) et `sortie/cumuls_a.json` (cumuls mis à jour, ASCII pur, pour `contenu-bloc` et `controle-bloc`).
+- Catégories : COUVERTURE (moteur non évalué, niveau A tient la règle), ACCORD, ABSTENTION, HORS_PERIMETRE, NON_COUVERT, FAUX_NEGATIF (tenue par marge alors que le moteur strict a franchi un seuil).
+- Conditions de bascule vers l'actif, toutes requises : V1 dix séances traitées ; V2 trois couvertures réelles, une par épisode de panne ; V3 aucun faux négatif. Le module propose, il ne bascule jamais : la décision est celle de l'utilisateur.
+- Dix séances calmes ne peuvent pas révéler une erreur de calibration (chance de voir un faux négatif : de 9 à 26 % pour un vrai taux de 0,3 à 1 %). Le coefficient k est donc validé par l'épreuve de calibration de `test_observation_niveau_a.py`, pas par l'observation.
 - Un échec du module (code de sortie 1) n'a aucun effet sur le pilotage.
 - Tests : `python3 test_observation_niveau_a.py` (données synthétiques uniquement).

@@ -20,7 +20,13 @@ Chaque règle (R1 seuil de poids, R2 et R3 tranches de drawdown, R7 et R8 renfor
                         antérieures à la séance, est comparé à ce que le moteur strict a réellement fait :
                         ACCORD, ABSTENTION, ou FAUX_NEGATIF (tenue par marge, mais seuil franchi).
 
-Un cumul (séances, accords, couvertures, faux négatifs) mesure les conditions de bascule. La bascule vers
+Niveaux B et C, toujours en observation :
+  B   R1 « à confirmer » : une clôture d'Esquire PROBABLE qui porte le poids au seuil serait signalée (le moteur
+      strict ne dit rien). Le repli de mesure de R3 et la réserve fiscale demandent des données que ce module
+      n'a pas : ils restent des décisions de l'utilisateur.
+  C   les seuils des décisions (R1, R2, R3, R7, R8) ne bougent pas : tout écart avec le registre est signalé.
+
+Trois conditions de bascule : V1 durée, V2 couvertures (par épisode), V3 aucun faux négatif. La bascule vers
 l'actif n'est JAMAIS décidée par ce module : il la propose, l'utilisateur la décide.
 
 Bibliothèque standard uniquement ; aucun accès réseau ; aucune donnée personnelle dans ce fichier.
@@ -28,7 +34,7 @@ Bibliothèque standard uniquement ; aucun accès réseau ; aucune donnée person
 Commandes
   selftest   vecteurs de contrôle
   version    version et empreinte du fichier
-  observer   --params --etat --resultat --sortie [--moteur] [--cumuls] [--config]
+  observer   --params --etat --resultat --sortie [--etat-apres] [--moteur] [--cumuls] [--config]
 """
 from __future__ import annotations
 
@@ -41,7 +47,7 @@ import math
 import os
 import sys
 
-VERSION = "A-obs-1.0.0"
+VERSION = "ABC-obs-1.1.0"
 
 CONFIG_DEFAUT = {
     "k_sigma": 3.0,
@@ -50,17 +56,21 @@ CONFIG_DEFAUT = {
     "sigma_plancher": {"SPX": 0.008, "CW8": 0.008},
     "anciennete_defaut_seances": 5,
     "anciennete_max_seances": {"GOOGL": 7, "LLY": 7, "UNH": 7},
-    "bascule": {"seances_min": 10, "accords_min": 20, "couvertures_min": 3, "faux_negatifs_max": 0},
+    "bascule": {"seances_min": 10, "couvertures_min": 3, "faux_negatifs_max": 0},
 }
 
 TRANSITIONS = {"DECLENCHEE", "ELIGIBLE", "TOUCHE_GELE", "AGGRAVATION"}
 MODES_COMPTES = ("OFFICIEL", "RATTRAPAGE")
 
+# Niveau C : registre des seuils décidés (D1 à D8). Un écart n'est jamais corrigé ici, seulement signalé.
+INVARIANTS_C = {"R1": {"seuil": 0.038}, "R7": {"ratio_max": 0.95}, "R8": {"ratio_max": 0.85},
+                "R2": {"tranches": [-0.08, -0.12]}, "R3": {"tranches": [-0.15, -0.25, -0.35]}}
+
 
 class NonCouvert(Exception):
-    def __init__(self, statut: str, motif: str):
+    def __init__(self, statut: str, motif: str, extra: dict | None = None):
         super().__init__(motif)
-        self.statut, self.motif = statut, motif
+        self.statut, self.motif, self.extra = statut, motif, extra or {}
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -181,7 +191,8 @@ def regle_seuil_poids(m, cfg, p, rid, rp, etat_prec, cibles):
         v_dernier = w
     s = rp["seuil"]
     if w >= s:
-        raise NonCouvert("HORS_PERIMETRE", "seuil déjà atteint sur la dernière valeur : jugement laissé au moteur")
+        raise NonCouvert("HORS_PERIMETRE", "seuil déjà atteint sur la dernière valeur : jugement laissé au moteur",
+                         {"poids_estime": round(w, 6), "ok": ok, "qualite": q})
     x = s * (1 - w) / (w * (1 - s)) - 1
     return marge(m, cfg, cle, marche, ser, x, m.lire_date(cibles.get(marche, cibles["XNYS"])), d_dernier, v_dernier,
                  q, ok, avert, {"poids_estime": round(w, 6), "seuil": s, "sens": "hausse"})
@@ -258,28 +269,67 @@ def regle_renfort(m, cfg, p, rid, rp, etat_prec, cibles):
 EVALUATEURS = {"seuil_poids": regle_seuil_poids, "tranches_drawdown": regle_tranches, "renfort": regle_renfort}
 
 
+def niveau_b_r1(m, cfg, p, etat_prec, etat_apres, cibles) -> dict:
+    """B · R1 « à confirmer » : le poids estimé sur la dernière clôture, même PROBABLE, atteint-il le seuil ?
+    Les clôtures viennent de l'état APRÈS l'exécution (celle de la séance cible y figure), le suivi de l'état avant."""
+    out = {}
+    for rid, rp in p.get("regles", {}).items():
+        if rp.get("type") != "seuil_poids":
+            continue
+        e = {**etat_prec, "marche": (etat_apres or etat_prec).get("marche")}
+        try:
+            regle_seuil_poids(m, cfg, p, rid, rp, e, cibles)
+            out[rid] = {"statut": "AUCUNE"}
+        except NonCouvert as x:
+            ex = x.extra
+            if "poids_estime" not in ex:
+                out[rid] = {"statut": "NON_EVALUABLE", "motif": x.motif}
+            elif ex.get("ok") is False:
+                out[rid] = {"statut": "ALERTE_A_CONFIRMER", **ex}
+            else:
+                out[rid] = {"statut": "SEUIL_ATTEINT_JUGE_PAR_LE_MOTEUR", **ex}
+    return out
+
+
+def _egal(a, b) -> bool:
+    if isinstance(b, list):
+        return isinstance(a, list) and len(a) == len(b) and all(_egal(x, y) for x, y in zip(a, b))
+    return isinstance(a, (int, float)) and math.isclose(a, b, abs_tol=1e-12)
+
+
+def niveau_c(p) -> dict:
+    """C · les seuils décidés n'ont pas bougé. R11 et R14 ne sont pas contrôlés ici."""
+    ecarts = []
+    for rid, attendu in INVARIANTS_C.items():
+        rp = (p.get("regles") or {}).get(rid)
+        if rp is None:
+            ecarts.append(f"{rid} absente des paramètres")
+            continue
+        for cle, ref in attendu.items():
+            val = [t.get("seuil") for t in rp.get("tranches", [])] if cle == "tranches" else rp.get(cle)
+            if not _egal(val, ref):
+                ecarts.append(f"{rid} {cle} : {val} au lieu de {ref}")
+    return {"conforme": not ecarts, "ecarts": ecarts}
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # Observation, cumuls, conditions de bascule
 # ════════════════════════════════════════════════════════════════════════════
 
 def cumuls_vides() -> dict:
     return {"schema": "cumuls-observation-a", "seances": 0, "accords": 0, "couvertures": 0, "faux_negatifs": 0,
-            "serie_sans_faux_negatif": 0, "derniere_seance": None}
+            "en_couverture": False, "derniere_seance": None}
 
 
 def evaluer_bascule(cumuls: dict, cfg: dict) -> dict:
     b = cfg["bascule"]
     criteres = [
-        {"id": "B1", "libelle": "séances d'observation traitées", "requis": f">= {b['seances_min']}",
+        {"id": "V1", "libelle": "séances d'observation traitées", "requis": f">= {b['seances_min']}",
          "actuel": cumuls["seances"], "ok": cumuls["seances"] >= b["seances_min"]},
-        {"id": "B2", "libelle": "séances consécutives sans faux négatif", "requis": f">= {b['seances_min']}",
-         "actuel": cumuls["serie_sans_faux_negatif"], "ok": cumuls["serie_sans_faux_negatif"] >= b["seances_min"]},
-        {"id": "B3", "libelle": "accords de contre-épreuve (tenue par marge, aucun franchissement)",
-         "requis": f">= {b['accords_min']}", "actuel": cumuls["accords"], "ok": cumuls["accords"] >= b["accords_min"]},
-        {"id": "B4", "libelle": "couvertures réelles (moteur strict non évalué, niveau A l'aurait tenue)",
+        {"id": "V2", "libelle": "couvertures réelles, une par épisode (moteur strict non évalué, niveau A l'aurait tenue)",
          "requis": f">= {b['couvertures_min']}", "actuel": cumuls["couvertures"],
          "ok": cumuls["couvertures"] >= b["couvertures_min"]},
-        {"id": "B5", "libelle": "faux négatifs cumulés", "requis": f"<= {b['faux_negatifs_max']}",
+        {"id": "V3", "libelle": "faux négatifs cumulés", "requis": f"<= {b['faux_negatifs_max']}",
          "actuel": cumuls["faux_negatifs"], "ok": cumuls["faux_negatifs"] <= b["faux_negatifs_max"]},
     ]
     manquants = [c["id"] for c in criteres if not c["ok"]]
@@ -289,27 +339,32 @@ def evaluer_bascule(cumuls: dict, cfg: dict) -> dict:
 
 
 def maj_cumuls(cumuls: dict | None, bilan: dict, seance: str, mode: str) -> tuple:
-    """Cumuls après cette exécution. Une séance ne compte qu'une fois ; seuls OFFICIEL et RATTRAPAGE comptent."""
-    c = {**cumuls_vides(), **(cumuls or {})}
+    """Cumuls après cette exécution. Une séance ne compte qu'une fois ; seuls OFFICIEL et RATTRAPAGE comptent.
+    Une couverture compte une fois par épisode : des séances consécutives où le niveau A tient au moins une règle
+    que le moteur strict n'a pas pu évaluer valent une couverture (une panne de données, pas trois règles)."""
+    vides = cumuls_vides()
+    c = {**vides, **{k: v for k, v in (cumuls or {}).items() if k in vides}}
     nouveau = c["derniere_seance"] != seance and mode in MODES_COMPTES
     if nouveau:
+        couvert = bool(bilan.get("rids_couverts"))
         c["seances"] += 1
         c["accords"] += bilan["accords"]
-        c["couvertures"] += bilan["couvertures"]
+        c["couvertures"] += 1 if couvert and not c["en_couverture"] else 0
+        c["en_couverture"] = couvert
         c["faux_negatifs"] += bilan["faux_negatifs"]
-        c["serie_sans_faux_negatif"] = 0 if bilan["faux_negatifs"] else c["serie_sans_faux_negatif"] + 1
         c["derniere_seance"] = seance
     return c, nouveau
 
 
-def observer(m, params: dict, etat_prec: dict | None, resultat: dict, cfg: dict, cumuls: dict | None = None) -> dict:
+def observer(m, params: dict, etat_prec: dict | None, resultat: dict, cfg: dict, cumuls: dict | None = None,
+             etat_apres: dict | None = None) -> dict:
     p = m.charger_params(params)
     etat_prec = etat_prec or {}
     mode = resultat["mode"]
     seance, instant = mode["seance_cible"], mode["maintenant_utc"]
     cibles = m.seances_par_marche(seance, m.lire_instant(instant))
     regles, bilan = {}, {"non_evaluees_strict": 0, "couvertures": 0, "non_couverts": 0, "accords": 0,
-                         "abstentions": 0, "faux_negatifs": 0, "hors_perimetre": 0}
+                         "abstentions": 0, "faux_negatifs": 0, "hors_perimetre": 0, "rids_couverts": []}
     for rid, rp in p.get("regles", {}).items():
         fn = EVALUATEURS.get(rp["type"])
         if fn is None:
@@ -327,6 +382,7 @@ def observer(m, params: dict, etat_prec: dict | None, resultat: dict, cfg: dict,
             if rec["verdict"] == "TENUE_PAR_MARGE":
                 rec["categorie"] = "COUVERTURE"
                 bilan["couvertures"] += 1
+                bilan["rids_couverts"].append(rid)
             else:
                 rec["categorie"] = "NON_COUVERT"
                 bilan["non_couverts"] += 1
@@ -348,15 +404,24 @@ def observer(m, params: dict, etat_prec: dict | None, resultat: dict, cfg: dict,
                     if rp.get("garde_date") and m.lire_date(seance) >= m.lire_date(rp["garde_date"]))
     c, nouveau = maj_cumuls(cumuls, bilan, seance, mode["mode"])
     bascule = evaluer_bascule(c, cfg)
-    ligne = (f"Observation A (niveau A, observation seule, aucune notification) : "
-             f"{bilan['non_evaluees_strict']} règle(s) non évaluée(s) par le moteur, {bilan['couvertures']} tenue(s) par marge, "
+    b = niveau_b_r1(m, cfg, p, etat_prec, etat_apres, cibles)
+    cc = niveau_c(p)
+    a_confirmer = sorted(r for r, v in b.items() if v["statut"] == "ALERTE_A_CONFIRMER")
+    ligne = (f"Observation A, B, C (observation seule, aucune notification) : "
+             f"A : {bilan['non_evaluees_strict']} règle(s) non évaluée(s) par le moteur, {bilan['couvertures']} tenue(s) par marge, "
              f"{bilan['accords']} accord(s), {bilan['faux_negatifs']} faux négatif(s) ; "
+             f"B : {'R1 À CONFIRMER' if a_confirmer else 'aucune alerte R1 à confirmer'} ; "
+             f"C : {'seuils conformes' if cc['conforme'] else 'ÉCART ' + ' ; '.join(cc['ecarts'])} ; "
              f"séances d'observation {c['seances']}/{cfg['bascule']['seances_min']} ; {bascule['verdict']}.")
+    if a_confirmer:
+        ligne = "ALERTE R1 À CONFIRMER (clôture non validée). " + ligne
+    if not cc["conforme"]:
+        ligne = "ALERTE SEUIL MODIFIÉ. " + ligne
     if bilan["faux_negatifs"]:
         ligne = "ALERTE FAUX NÉGATIF. " + ligne
     return {"version_observation": VERSION, "seance": seance, "instant": instant, "mode": mode["mode"],
             "config": {k: cfg[k] for k in ("k_sigma", "anciennete_defaut_seances", "anciennete_max_seances")},
-            "bilan": bilan, "regles": regles, "gardes_expirees_retirables": gardes,
+            "bilan": bilan, "regles": regles, "b": b, "c": cc, "gardes_expirees_retirables": gardes,
             "cumuls": c, "seance_nouvelle": nouveau, "bascule": bascule, "ligne_rapport": ligne,
             "ligne_journal": [seance, instant, mode["mode"], str(bilan["non_evaluees_strict"]), str(bilan["couvertures"]),
                               str(bilan["accords"]), str(bilan["abstentions"]), str(bilan["faux_negatifs"]),
@@ -377,9 +442,19 @@ def selftest() -> dict:
     c2, nouveau2 = maj_cumuls(c, {"accords": 2, "couvertures": 1, "faux_negatifs": 0}, "2026-12-14", "OFFICIEL")
     ok.append(("une séance ne compte qu'une fois", nouveau and not nouveau2 and c2["seances"] == 1))
     c3, _ = maj_cumuls(c2, {"accords": 0, "couvertures": 0, "faux_negatifs": 1}, "2026-12-15", "OFFICIEL")
-    ok.append(("un faux négatif remet la série à zéro", c3["serie_sans_faux_negatif"] == 0 and c3["faux_negatifs"] == 1))
+    ok.append(("un faux négatif est cumulé", c3["faux_negatifs"] == 1))
     c4, _ = maj_cumuls(c3, {"accords": 9, "couvertures": 0, "faux_negatifs": 0}, "2026-12-16", "CONTROLE")
     ok.append(("le mode CONTRÔLE ne compte pas", c4["seances"] == c3["seances"]))
+    e1, _ = maj_cumuls(None, {"accords": 0, "faux_negatifs": 0, "rids_couverts": ["R1"]}, "2026-12-14", "OFFICIEL")
+    e2, _ = maj_cumuls(e1, {"accords": 0, "faux_negatifs": 0, "rids_couverts": ["R1", "R3"]}, "2026-12-15", "OFFICIEL")
+    e3, _ = maj_cumuls(e2, {"accords": 0, "faux_negatifs": 0, "rids_couverts": []}, "2026-12-16", "OFFICIEL")
+    e4, _ = maj_cumuls(e3, {"accords": 0, "faux_negatifs": 0, "rids_couverts": ["R8"]}, "2026-12-17", "OFFICIEL")
+    ok.append(("une couverture compte par épisode", e2["couvertures"] == 1 and e4["couvertures"] == 2))
+    ref = {r: {"tranches": [{"seuil": s} for s in a["tranches"]]} if "tranches" in a else dict(a)
+           for r, a in INVARIANTS_C.items()}
+    ok.append(("seuils du registre conformes", niveau_c({"regles": ref})["conforme"]))
+    ref["R1"]["seuil"] = 0.05
+    ok.append(("un seuil modifié est signalé", not niveau_c({"regles": ref})["conforme"]))
     return {"ok": all(v for _, v in ok), "controles": ok, "version": VERSION}
 
 
@@ -400,6 +475,7 @@ def main(argv=None) -> int:
     a.add_argument("--params", required=True)
     a.add_argument("--etat", help="état lu AVANT l'exécution du moteur (celui du journal)")
     a.add_argument("--resultat", required=True, help="sortie/resultat.json du moteur")
+    a.add_argument("--etat-apres", help="sortie/etat.json écrit par le moteur (niveau B : dernière clôture collectée)")
     a.add_argument("--cumuls", help="cumuls précédents (bloc du journal), absent à la première exécution")
     a.add_argument("--config", help="surcharge JSON de la configuration (facultatif)")
     a.add_argument("--sortie", required=True)
@@ -414,7 +490,8 @@ def main(argv=None) -> int:
         return 0
     try:
         m = charger_moteur(x.moteur)
-        res = observer(m, _lire(x.params), _lire(x.etat), _lire(x.resultat), fusionner_config(_lire(x.config)), _lire(x.cumuls))
+        res = observer(m, _lire(x.params), _lire(x.etat), _lire(x.resultat), fusionner_config(_lire(x.config)), _lire(x.cumuls),
+                       _lire(x.etat_apres))
         os.makedirs(x.sortie, exist_ok=True)
         with open(os.path.join(x.sortie, "observation_a.json"), "w", encoding="utf-8") as f:
             json.dump(res, f, ensure_ascii=False, indent=1)
