@@ -52,3 +52,4 @@ Les trois listes doivent être vides.
 
 - 15/12/2026 : décisions consignées ; branche `claude/refonte-kiss` créée.
 - 15/12/2026 : lot 0 — 49 tests synthétiques (dont 3 échecs attendus B1, B2, B3) et golden master de 3 scénarios figés sur rc5.
+- 15/12/2026 : lot 1 (rc6) — B1 périmètre CTO par `fiscalite.comptes_titres_ordinaires` (fonction `comptes_cto`) ; B2 revalorisation cumulée de plusieurs lignes ; B3 expositions fusionnées une fois dans `executer` (signature `diagnostic_complet(fin, params, expos)`) ; B5 une seule revalorisation ; B4 mentions personnelles retirées, périmètre fiscal lu dans `fiscalite.perimetre`. Golden master : seuls la version et le texte du périmètre changent.

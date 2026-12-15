@@ -38,7 +38,7 @@ import statistics
 import sys
 from zoneinfo import ZoneInfo
 
-VERSION = "3.0.0-rc5"
+VERSION = "3.0.0-rc6"
 SCHEMA_ETAT = "etat-pilotage-v3"
 VERSION_SCHEMA_ETAT = "3.1.0"      # 3.1 : booléen envoye, plus d'archives ni de performance (3.0 lu et converti)
 SCHEMA_PARAMS = "params-pilotage-v3"
@@ -1152,10 +1152,10 @@ def eval_tranches(rid, p, st, ctx):
 def eval_resultats(rid, p, st, ctx):
     """R4, R6 — règles de publication (faits sourcés extraits par l'agent).
 
-    R4 : critères connus à la publication ; cible fixée à la clôture de la séance
-    de réaction (V2 : « aucun ordre avant la clôture du 2/12 »).
-    R6 : alerte dès qu'un critère est rempli (V2 : « aucun ordre le 9/12 », rien de
-    plus) ; la transition de CEO est surveillée avant comme après la publication.
+    « resultats » : critères connus à la publication ; cible fixée à la clôture de la
+    séance de réaction (aucun ordre avant).
+    « resultats_vente » : alerte dès qu'un critère est rempli ; les critères sont
+    surveillés avant comme après la publication.
     Une règle ÉLIGIBLE n'est jamais renotifiée (V2 §6)."""
     jour = lire_date(ctx["seance"])
     dpub = lire_date(p["date_publication"])
@@ -1187,11 +1187,11 @@ def eval_resultats(rid, p, st, ctx):
             return r
         r["etat"] = "EN_ATTENTE"
         if jour < dpub:
-            r["notes"].append(f"publication le {fmt_date(dpub, False)} ; transition de CEO surveillée")
+            r["notes"].append(f"publication le {fmt_date(dpub, False)} ; critères surveillés")
         elif (faits.get("publie") or st.get("publication_notifiee")) and crit.get("arr_guide_sous_10pct") is None:
-            r["verifications"].append({"cle": [f"{rid}_criteres"], "raison": "croissance ARR guidée non extraite"})
+            r["verifications"].append({"cle": [f"{rid}_criteres"], "raison": "critère guidé non extrait"})
         elif crit.get("arr_guide_sous_10pct") is False:
-            r["notes"].append("croissance ARR guidée ≥ 10 % : critère non rempli ; transition de CEO toujours surveillée")
+            r["notes"].append("critère guidé non rempli ; autres critères toujours surveillés")
         return r
     dreac = lire_date(p.get("seance_reaction")) or seance_suivante(dpub)
     if jour < dpub:
@@ -1712,7 +1712,7 @@ def controler_finary(fin: dict, etat_prec: dict, params: dict, maintenant: dt.da
                 anciennes.setdefault(f"{age_h:.0f}", []).append(c["alias"])
         if c.get("synchro_ok") is False:
             # La synchro « réussie » de l'établissement ne dit pas quels comptes elle a rafraîchis : la date
-            # de mise à jour du compte est donnée à côté (la V2 la retient : « CTO/PEA/PER/LDDS du 20/11 18h31 UTC »).
+            # de mise à jour du compte est donnée à côté (comme dans la V2).
             maj = c.get("maj_compte")
             try:
                 maj_txt = lire_instant(maj).astimezone(dt.timezone.utc).strftime("%d/%m %H:%M UTC") if maj else None
@@ -2004,18 +2004,15 @@ def _date_iso(x) -> bool:
     return isinstance(x, str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", x))
 
 
-def diagnostic_complet(fin: dict, params: dict, etat: dict, mesures: dict) -> dict:
+def diagnostic_complet(fin: dict, params: dict, expos: dict) -> dict:
     """Moteurs B, C, D (hebdomadaire) : allocation, transparence, concentration,
-    liquidité, scénarios, simulations de décisions, plafonds et alertes de concentration."""
+    liquidité, scénarios, simulations de décisions, plafonds et alertes de concentration.
+    `expos` : expositions des fonds (état, collecte et paramètres fusionnés par executer)."""
     fa = fin["fa_total"]
     lignes = [l for l in fin["lignes"] if l.get("dans_fa", True)]
     par_id = {l["id"]: l for l in lignes}
-    expos = (etat.get("expositions") or {}) | (params.get("expositions_fonds") or {})
-    if not expos:
-        out_vide = "expositions des fonds absentes de l'état : transparence non évaluée"
-    else:
-        out_vide = None
-    out = {"denominateur": fa, "avertissement": out_vide}
+    out = {"denominateur": fa,
+           "avertissement": None if expos else "expositions des fonds absentes de l'état : transparence non évaluée"}
     env = {}
     for l in lignes:
         env[l["enveloppe"]] = env.get(l["enveloppe"], 0.0) + float(l["valeur_eur"])
@@ -2044,9 +2041,9 @@ def diagnostic_complet(fin: dict, params: dict, etat: dict, mesures: dict) -> di
     directs = {l["id"]: float(l["valeur_eur"]) for l in lignes if l.get("type") == "action"}
     out["actions_directes"] = {"total": sum(directs.values()), "poids": sum(directs.values()) / fa,
                                "top5": top_n(directs, 5, fa), "hhi": hhi(list(directs.values()))}
-    comptes_cto = set((params.get("fiscalite") or {}).get("comptes_titres_ordinaires") or [])
-    cto = {l["id"]: float(l["valeur_eur"]) for l in lignes if l.get("enveloppe") in comptes_cto and l.get("type") == "action"}
-    tot_cto = sum(float(l["valeur_eur"]) for l in lignes if l.get("enveloppe") in comptes_cto)
+    perimetre_cto = comptes_cto(params)
+    cto = {l["id"]: float(l["valeur_eur"]) for l in lignes if l.get("enveloppe") in perimetre_cto and l.get("type") == "action"}
+    tot_cto = sum(float(l["valeur_eur"]) for l in lignes if l.get("enveloppe") in perimetre_cto)
     if tot_cto:
         tri = sorted(cto.items(), key=lambda kv: -kv[1])
         out["poche_cto"] = {"total": tot_cto, "poids": {k: v / tot_cto for k, v in tri},
@@ -2185,12 +2182,12 @@ def revaloriser(fin: dict, mesures: dict) -> dict:
     for m in mesures.values():
         if isinstance(m, dict) and m.get("ligne") and m.get("detail") and m.get("valeur") is not None:
             for l in out["lignes"]:
-                if l["id"] == m["ligne"]:
+                if l["id"] == m["ligne"] and not l.get("revalorisee"):
                     l["valeur_eur_finary"] = l["valeur_eur"]
                     l["valeur_eur"] = m["detail"]["valeur_recalculee"]
                     l["revalorisee"] = True
-            out["fa_total"] = m["detail"]["denominateur_recalcule"]
-            out["fa_total_finary"] = fin.get("fa_total")
+                    out["fa_total"] += l["valeur_eur"] - l["valeur_eur_finary"]     # écarts cumulés
+                    out["fa_total_finary"] = fin.get("fa_total")
     return out
 
 
@@ -2354,8 +2351,8 @@ def bilan_fiscal_annee(params: dict, collecte: dict, seance, diag: dict | None =
     """R12 — plus-values nettes de l'année à partir de l'export des cessions fourni par
     l'utilisateur (Finary n'a pas l'historique), reports imputés, impôt au PFU, et
     économie possible en réalisant une moins-value latente avant le 31/12.
-    Périmètre : les comptes-titres de l'utilisateur ; ceux de sa partenaire ne sont pas
-    suivis, alors que l'imputation se fait sur tout le foyer fiscal s'ils sont imposés ensemble."""
+    Périmètre : les comptes-titres ordinaires suivis (paramètre fiscalite.comptes_titres_ordinaires) ;
+    l'imputation se fait sur tout le foyer fiscal, y compris des comptes non suivis."""
     annee = lire_date(seance).year
     taux = dict(TAUX_DEFAUT, **((params.get("fiscalite") or {}).get("taux") or {}))
     cess, erreurs = [], []
@@ -2374,21 +2371,27 @@ def bilan_fiscal_annee(params: dict, collecte: dict, seance, diag: dict | None =
     b["recolte_possible"] = {k: economie_recolte_moins_value(v, b["base_imposable"], taux["pfu_ir"] + taux["ps"])
                              for k, v in sorted(lat.items(), key=lambda kv: kv[1]) if v < 0}
     b["source"] = collecte.get("cessions_source") or "export des cessions fourni par l'utilisateur"
-    b["perimetre"] = "tes comptes-titres seulement ; ceux de ta partenaire ne sont pas suivis"
+    b["perimetre"] = (params.get("fiscalite") or {}).get("perimetre") or "comptes-titres suivis seulement"
     b["taux_verifies_le"] = taux.get("verifie_le")
     b["erreurs"] = erreurs
     return b
 
 
+def comptes_cto(params: dict) -> set:
+    """Comptes-titres ordinaires (fiscalité des plus-values), selon les paramètres."""
+    return set((params.get("fiscalite") or {}).get("comptes_titres_ordinaires") or [])
+
+
 def diagnostic_leger(fin: dict, params: dict) -> dict:
     fa = fin.get("fa_total")
+    cto = comptes_cto(params)
     env = {}
     for c in fin.get("comptes", []):
         if c.get("dans_fa", True):
             env[c["alias"]] = env.get(c["alias"], 0.0) + float(c["valeur"])
     latents = {}
     for l in fin.get("lignes", []):
-        if l.get("pru_eur") is not None and l.get("quantite") and l.get("enveloppe", "").startswith("CTO"):
+        if l.get("pru_eur") is not None and l.get("quantite") and l.get("enveloppe") in cto:
             latents[l["id"]] = float(l["valeur_eur"]) - float(l["quantite"]) * float(l["pru_eur"])
     return {"fa_total": fa, "brut": fin.get("brut"), "latents_cto": latents,
             "enveloppes": {k: {"valeur": v, "poids": v / fa if fa else None} for k, v in sorted(env.items(), key=lambda kv: -kv[1])}}
@@ -2416,8 +2419,8 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
     for l in fin.get("lignes", []):
         if l.get("solde_suivi"):
             soldes[l["solde_suivi"]] = float(l["valeur_eur"])
-    consolide = poids_consolides(fin, (etat0.get("expositions") or {}) | (collecte.get("expositions") or {})
-                                 | (params.get("expositions_fonds") or {}))
+    expos = (etat0.get("expositions") or {}) | (collecte.get("expositions") or {}) | (params.get("expositions_fonds") or {})
+    consolide = poids_consolides(fin, expos)
     if consolide:
         mesures["_consolide"] = consolide
     ctx = {"seance": seance, "mode": mode["mode"], "mesures": mesures, "faits": collecte.get("faits", {}), "consolide": consolide,
@@ -2572,7 +2575,7 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
     fiscalite = bilan_fiscal_annee(params, collecte, seance, diag) if collecte.get("cessions") is not None else None
     complet = None
     if fin and (mode["hebdomadaire"] or run.get("forcer_hebdomadaire")):
-        complet = diagnostic_complet(revaloriser(fin, mesures), params, etat, mesures)
+        complet = diagnostic_complet(fin_rev, params, expos)
     aurait_notifie = [e for e in (etat if ecrire else etat0).get("evenements", [])
                       if rodage and e["id"] in crees and e.get("notifier")]
     return {"version_moteur": VERSION, "mode": mode, "origine_etat": origine, "sans_etat": sans_etat,

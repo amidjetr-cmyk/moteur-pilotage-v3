@@ -24,6 +24,13 @@ python3 -I moteur_v3.py controle-bloc --fichier sortie/etat.json --h <h>  # cont
 - Une seule sauvegarde (N−1). Un état antérieur à rc5 est converti au chargement, sans être invalidé.
 - `executer` refuse des paramètres dont l'empreinte diffère de celle annoncée par le prompt.
 
+## Tests
+
+- `python3 -I test_synthetique.py` : tests publics sur données entièrement fictives (évaluateurs, pipeline, golden master `attendus/`).
+- Après un changement de sortie voulu et vérifié : `MAJ_ATTENDUS=1 python3 -I test_synthetique.py`, puis relire le diff de `attendus/`.
+
 ## Ce qu'il ne faut pas publier
 
-Les tests (`test_moteur_v3.py`) et les fichiers de rejeu utilisent des données réelles : ils restent privés.
+Les tests `test_moteur_v3.py` et les fichiers de rejeu utilisent des données réelles : ils restent privés.
+Aucun libellé, critère ou périmètre propre au portefeuille dans le code : ils vont dans `params.json`
+(par exemple `fiscalite.comptes_titres_ordinaires`, `fiscalite.perimetre`).

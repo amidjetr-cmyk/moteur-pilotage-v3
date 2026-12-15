@@ -10,7 +10,7 @@
    "seance_comptee": "2026-12-14"
   },
   "derniere_seance_officielle": "2026-12-14",
-  "empreinte": "7a4887f85593aab7febe11ff7f2c9db0637a904e1e12fda489fd1ea4f203789d",
+  "empreinte": "d2cba3fe0f199d6328a49f7f2eeff9476c5b7f542d4c03fe2249adfd147f8402",
   "evenements": [
    {
     "cree_le": "2026-12-14T22:00:00+00:00",
@@ -65,7 +65,7 @@
     "mode": "OFFICIEL",
     "run_id": "test",
     "seance": "2026-12-14",
-    "version_moteur": "3.0.0-rc5"
+    "version_moteur": "3.0.0-rc6"
    }
   ],
   "marche": {
@@ -277,7 +277,7 @@
   "| R12 · Fiscalité | rappel du 14/12 |  |  | EN ATTENTE |",
   "| R14 · Émetteur | Acme ≥ 31,12 % | ≥ 30 % | −1,12 pt | DÉCLENCHÉE |",
   "",
-  "**Fiscalité 2026 (R12)** — export des cessions fourni par l'utilisateur : 1 cession(s), plus-values nettes 1 200 € ; reports imputés 300 € ; base imposable 900 € ; impôt PFU ≈ 283 € (taux vérifiés le 23/11/2026). Périmètre : tes comptes-titres seulement ; ceux de ta partenaire ne sont pas suivis.",
+  "**Fiscalité 2026 (R12)** — export des cessions fourni par l'utilisateur : 1 cession(s), plus-values nettes 1 200 € ; reports imputés 300 € ; base imposable 900 € ; impôt PFU ≈ 283 € (taux vérifiés le 23/11/2026). Périmètre : comptes-titres suivis seulement.",
   "",
   "**Latents CTO (cours Finary) :** ACME 7 000 €",
   "",
@@ -341,7 +341,7 @@
   "| Renfort fonds | 1 000 € | 1,96 pt | −300 € | 1 000 € | — |",
   "| Renfort Acme | 500 € | 0,98 pt | −150 € | 1 500 € | Acme 33,33 % (avant 32,35 %) |",
   "",
-  "Fiscalité de l'année (R12) : plus-values nettes 1 200 €, base imposable 900 €, impôt PFU ≈ 283 € (export des cessions fourni par l'utilisateur ; tes comptes-titres seulement ; ceux de ta partenaire ne sont pas suivis).",
+  "Fiscalité de l'année (R12) : plus-values nettes 1 200 €, base imposable 900 €, impôt PFU ≈ 283 € (export des cessions fourni par l'utilisateur ; comptes-titres suivis seulement).",
   "",
   "## E. Recommandations",
   "",
@@ -820,7 +820,7 @@
    "mv_expirees": [],
    "mv_reportables_restantes": [],
    "net_annee": 1200.0,
-   "perimetre": "tes comptes-titres seulement ; ceux de ta partenaire ne sont pas suivis",
+   "perimetre": "comptes-titres suivis seulement",
    "recolte_possible": {},
    "source": "export des cessions fourni par l'utilisateur",
    "taux_verifies_le": "2026-11-23"
@@ -1658,6 +1658,6 @@
    }
   },
   "verifications_requises": [],
-  "version_moteur": "3.0.0-rc5"
+  "version_moteur": "3.0.0-rc6"
  }
 }

@@ -459,25 +459,22 @@ class Pipeline(unittest.TestCase):
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Défauts connus (B1, B2, B3) : échecs attendus jusqu'au lot 1
+# Défauts corrigés au lot 1 (B1, B2, B3)
 # ════════════════════════════════════════════════════════════════════════════
 
 class DefautsConnus(unittest.TestCase):
-    @unittest.expectedFailure
     def test_b1_perimetre_cto_par_parametre(self):
         fin = {"fa_total": 100.0, "comptes": [], "lignes": [
             {"id": "X", "enveloppe": "TITRES", "pru_eur": 10.0, "quantite": 2, "valeur_eur": 30.0}]}
         p = {"fiscalite": {"comptes_titres_ordinaires": ["TITRES"]}}
         self.assertEqual(m.diagnostic_leger(fin, p)["latents_cto"], {"X": 10.0})
 
-    @unittest.expectedFailure
     def test_b2_revalorisation_de_plusieurs_lignes(self):
         fin = {"fa_total": 1000.0, "lignes": [{"id": "A", "valeur_eur": 100.0}, {"id": "B", "valeur_eur": 200.0}]}
         mesures = {"m1": {"ligne": "A", "valeur": 0.1, "detail": {"valeur_recalculee": 110.0, "denominateur_recalcule": 1010.0}},
                    "m2": {"ligne": "B", "valeur": 0.2, "detail": {"valeur_recalculee": 190.0, "denominateur_recalcule": 990.0}}}
         self.assertAlmostEqual(m.revaloriser(fin, mesures)["fa_total"], 1000.0)
 
-    @unittest.expectedFailure
     def test_b3_expositions_collectees_dans_l_hebdomadaire(self):
         p = params()
         expos = p.pop("expositions_fonds")
