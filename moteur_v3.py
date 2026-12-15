@@ -481,6 +481,8 @@ def valider_observations(observations, cle, date_cible, nature, precedent=None,
         manque.append("source primaire exigée par la V2")
         if res["qualite"] == "VALIDE":
             res["qualite"] = "PROBABLE"
+    if "sources_min" in exigences and int(exigences["sources_min"]) <= 1 and exigences.get("primaire_requise") is False:
+        res["source_unique_admise"] = True          # D11 : une source datée suffit, déclarée dans les paramètres
     if manque:
         res["recoupement_insuffisant"] = " ; ".join(manque)
         res["drapeaux"].append("recoupement insuffisant : " + res["recoupement_insuffisant"])
@@ -507,7 +509,8 @@ def qualite_suffit_pour_transition(mesure: dict | None) -> bool:
     if q == "VALIDE":
         return True
     if q == "PROBABLE":
-        return any(s.get("type") in ("primaire", "finary") and s.get("extraction") != "resume_modele"
+        admise = mesure.get("source_unique_admise")
+        return any((s.get("type") in ("primaire", "finary") or admise) and s.get("extraction") != "resume_modele"
                    for s in mesure.get("sources", []))
     return False
 
@@ -2747,6 +2750,12 @@ def selftest() -> dict:
     """Vecteurs de contrôle : un écart signale un fichier corrompu ou mal recopié."""
     ok = []
     ok.append(("pâques 2026", paques(2026) == dt.date(2026, 4, 5)))
+    obs = [{"cle": "X", "valeur": 100.0, "date_obs": "2026-12-14", "source_nom": "S", "source_type": "secondaire",
+            "extraction": "extrait_textuel"}]
+    d11 = valider_observations(obs, "X", "2026-12-14", "indice", exigences={"sources_min": 1, "primaire_requise": False})
+    v2 = valider_observations(obs, "X", "2026-12-14", "indice", exigences={"sources_min": 1})
+    ok.append(("D11 : une source secondaire datée suffit si les paramètres l'admettent",
+               qualite_suffit_pour_transition(d11) and not qualite_suffit_pour_transition(v2)))
     ok.append(("thanksgiving 2026 fermé", not est_seance(dt.date(2026, 11, 26))))
     ok.append(("27/11/2026 écourtée", dt.date(2026, 11, 27) in fermetures_anticipees_nyse(2026)))
     ok.append(("clôture US 27/10/2026 = 21h Paris",
