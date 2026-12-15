@@ -10,7 +10,7 @@
    "seance_comptee": "2026-12-14"
   },
   "derniere_seance_officielle": "2026-12-14",
-  "empreinte": "5fa4f09480ccf84f16a9f3a9186ce935d31434b02b2b4ee33723e71950cf5b20",
+  "empreinte": "dfb63752c5b7f6429cb833b5462a0feb28984c5adbb7a8056b21de1d2ba9dd70",
   "evenements": [
    {
     "cree_le": "2026-12-15T03:00:00+00:00",
@@ -32,7 +32,7 @@
     "mode": "RATTRAPAGE",
     "run_id": "test",
     "seance": "2026-12-14",
-    "version_moteur": "3.0.0-rc6"
+    "version_moteur": "3.0.0-rc7"
    }
   ],
   "marche": {
@@ -76,34 +76,23 @@
      },
      {
       "date": "2026-12-10",
-      "eur": 6311.926605505,
-      "fx": 1.09,
       "ok": true,
       "q": "VALIDE",
       "v": 6880.0
      },
      {
       "date": "2026-12-11",
-      "eur": 6255.707762557,
-      "fx": 1.095,
       "ok": true,
       "q": "VALIDE",
       "v": 6850.0
      },
      {
       "date": "2026-12-14",
-      "eur": 6045.454545455,
-      "fx": 1.1,
       "ok": true,
       "q": "VALIDE",
       "v": 6650.0
      }
     ],
-    "hwm_eur": {
-     "complet": false,
-     "date": "2026-10-01",
-     "valeur": 6363.636363636
-    },
     "hwm_usd": {
      "complet": true,
      "date": "2026-10-01",
@@ -150,12 +139,6 @@
     },
     "us10y": 4.15,
     "vix": 17.0
-   },
-   "reference": {
-    "brent": 70.0,
-    "date": "2026-06-01",
-    "us10y": 4.0,
-    "vix": 15.0
    }
   },
   "regles": {
@@ -231,11 +214,11 @@
  "rapport": [
   "**Séance de référence : 14/12/2026** · mode RATTRAPAGE · patrimoine financier 50 000,00 € · [[AGENT: fraîcheur Finary par établissement]]",
   "",
-  "**Ligne du jour** — ACME 160,00 $ soit 145,45 € (EUR/USD BCE 1,1000) ; poids 29,36 % (Finary 30,00 %) ; distance à 30,0 % : 0,64 pt · S&P 500 : DD_EUR −5,00 % (baisse exacte en EUR, majorant, plus haut EUR incomplet) ; DD_USD −5,00 % ; formule V2 −5,00 % · Prochain : 20/12 (rappel : Fiscalité)",
+  "**Ligne du jour** — ACME 160,00 $ soit 145,45 € (EUR/USD BCE 1,1000) ; poids 29,36 % (Finary 30,00 %) ; distance à 30,0 % : 0,64 pt · S&P 500 : DD_EUR −5,00 % (formule V2) ; DD_USD −5,00 % · Prochain : 20/12 (rappel : Fiscalité)",
   "",
   "**Rattrapage** — clôtures intégrées : 10/12 (SPX) ; 11/12 (SPX). Règles évaluées sur la séance cible seulement (aucun relevé Finary daté des séances manquées).",
   "",
-  "**Régime** — 10 ans US 4,15 % (5 pb vs dernier état ; 15 pb vs 01/06) · Brent 73,0 $ (1,4 % vs dernier état ; 4,3 % vs 01/06) · VIX 17,0 · EUR/USD BCE 1,1000 · Fed : [[AGENT: anticipation du prochain mouvement, source datée]] · pas de rupture (V2)",
+  "**Régime** — 10 ans US 4,15 % (5 pb vs dernier état) · Brent 73,0 $ (1,4 % vs dernier état) · VIX 17,0 · EUR/USD BCE 1,1000 · Fed : [[AGENT: anticipation du prochain mouvement, source datée]] · pas de rupture",
   "",
   "**Changé depuis la dernière exécution**",
   "[[AGENT: 5 lignes au plus, à partir de `regles`, `anomalies` et `evenements_crees`]]",
@@ -320,139 +303,6 @@
       "total_min": 1400.0
      }
     }
-   },
-   "dd_eur_spx": {
-    "borne": "majorant, plus haut EUR incomplet",
-    "cles_source": [
-     "SPX",
-     "EURUSD"
-    ],
-    "composantes": [
-     {
-      "cle": "SPX",
-      "date_cible": "2026-12-14",
-      "date_retenue": "2026-12-14",
-      "date_seance": "2026-12-14",
-      "drapeaux": [
-       "date 2026-12-10 ≠ séance 2026-12-14 (src_a)",
-       "date 2026-12-10 ≠ séance 2026-12-14 (src_b)",
-       "date 2026-12-11 ≠ séance 2026-12-14 (src_a)",
-       "date 2026-12-11 ≠ séance 2026-12-14 (src_b)"
-      ],
-      "ecart": 0.0,
-      "qualite": "VALIDE",
-      "sources": [
-       {
-        "date_obs": "2026-12-14",
-        "extraction": "extrait_textuel",
-        "nom": "src_a",
-        "type": "primaire",
-        "url": "https://exemple.invalid/src_a/SPX",
-        "valeur": 6650.0
-       },
-       {
-        "date_obs": "2026-12-14",
-        "extraction": "extrait_textuel",
-        "nom": "src_b",
-        "type": "primaire",
-        "url": "https://exemple.invalid/src_b/SPX",
-        "valeur": 6650.0
-       }
-      ],
-      "valeur": 6650.0,
-      "variation": -0.02919708
-     },
-     {
-      "cle": "EURUSD",
-      "date_cible": "2026-12-14",
-      "date_retenue": "2026-12-14",
-      "date_seance": "2026-12-14",
-      "drapeaux": [
-       "date 2026-12-10 ≠ séance 2026-12-14 (BCE)",
-       "valeur antérieure à la séance cible (report autorisé)"
-      ],
-      "ecart": 0.004555809,
-      "qualite": "PROBABLE",
-      "sources": [
-       {
-        "date_obs": "2026-12-14",
-        "extraction": "extrait_textuel",
-        "nom": "BCE",
-        "type": "primaire",
-        "url": "https://exemple.invalid/BCE/EURUSD",
-        "valeur": 1.1
-       },
-       {
-        "date_obs": "2026-12-11",
-        "extraction": "extrait_textuel",
-        "nom": "BCE",
-        "type": "primaire",
-        "url": "https://exemple.invalid/BCE/EURUSD",
-        "valeur": 1.095
-       }
-      ],
-      "valeur": 1.1
-     },
-     {
-      "cle": "SPX_PLUS_HAUT",
-      "qualite": "VALIDE",
-      "sources": [
-       {
-        "extraction": "extrait_textuel",
-        "type": "primaire"
-       }
-      ]
-     }
-    ],
-    "mesure": "baisse exacte en EUR",
-    "plus_haut_eur": {
-     "complet": false,
-     "date": "2026-10-01",
-     "valeur": 6363.636363636
-    },
-    "plus_haut_usd": {
-     "complet": true,
-     "date": "2026-10-01",
-     "init_verifie": true,
-     "valeur": 7000.0
-    },
-    "qualite": "PROBABLE",
-    "sources": [
-     {
-      "date_obs": "2026-12-14",
-      "extraction": "extrait_textuel",
-      "nom": "src_a",
-      "type": "primaire",
-      "url": "https://exemple.invalid/src_a/SPX",
-      "valeur": 6650.0
-     },
-     {
-      "date_obs": "2026-12-14",
-      "extraction": "extrait_textuel",
-      "nom": "src_b",
-      "type": "primaire",
-      "url": "https://exemple.invalid/src_b/SPX",
-      "valeur": 6650.0
-     },
-     {
-      "date_obs": "2026-12-14",
-      "extraction": "extrait_textuel",
-      "nom": "BCE",
-      "type": "primaire",
-      "url": "https://exemple.invalid/BCE/EURUSD",
-      "valeur": 1.1
-     },
-     {
-      "date_obs": "2026-12-11",
-      "extraction": "extrait_textuel",
-      "nom": "BCE",
-      "type": "primaire",
-      "url": "https://exemple.invalid/BCE/EURUSD",
-      "valeur": 1.095
-     }
-    ],
-    "valeur": -0.05,
-    "valeur_eur": 6045.454545455
    },
    "dd_eur_spx_formule_v2": {
     "cles_source": [
@@ -852,23 +702,15 @@
     "us10y": 4.15,
     "vix": 17.0
    },
-   "derive_v3": false,
    "eurusd": 1.1,
-   "motifs_v2": [],
-   "motifs_v3": [],
+   "motifs": [],
    "precedent": {
     "brent": 72.0,
     "date": "2026-12-09",
     "us10y": 4.1,
     "vix": 16.0
    },
-   "reference": {
-    "brent": 70.0,
-    "date": "2026-06-01",
-    "us10y": 4.0,
-    "vix": 15.0
-   },
-   "rupture_v2": false
+   "rupture": false
   },
   "regles": {
    "R1": {
@@ -965,8 +807,6 @@
     "verifications": []
    }
   },
-  "rodage": false,
-  "rodage_aurait_notifie": [],
   "sans_etat": false,
   "seance_non_traitee": false,
   "seances_integrees": {
@@ -1163,6 +1003,6 @@
    }
   },
   "verifications_requises": [],
-  "version_moteur": "3.0.0-rc6"
+  "version_moteur": "3.0.0-rc7"
  }
 }

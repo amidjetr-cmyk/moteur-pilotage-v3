@@ -67,7 +67,7 @@ PARAMS = {
                "mesure": "poids_r1", "seuil": 0.30, "rearmement": 0.28, "aggravation": 0.01,
                "cible_allegement": 0.25, "statut_validation": "VALIDE"},
         "R2": {"type": "tranches_drawdown", "libelle": "Renfort indice", "mesure": "dd_eur_spx_formule_v2",
-               "mesure_observation": "dd_eur_spx", "compte_source": "LIVRET", "garde_date": "2026-01-01",
+               "compte_source": "LIVRET", "garde_date": "2026-01-01",
                "tranches": [{"id": "T1", "seuil": -0.10, "montant": 1000.0},
                             {"id": "T2", "seuil": -0.20, "montant": 1000.0}],
                "statut_validation": "VALIDE"},
@@ -449,13 +449,12 @@ class Pipeline(unittest.TestCase):
         r = m.executer(params(), corrompu, collecte(MARDI, "2026-12-14"), [bon])
         self.assertEqual(r["origine_etat"], "sauvegarde N−1")
 
-    def test_rodage(self):
-        c = collecte(MARDI, "2026-12-14", dd_spx=-0.12)
+    def test_rodage_refuse(self):
+        """Depuis rc7, un reste de rodage dans la collecte est refusé au lieu d'envoyer sans le dire."""
+        c = collecte(MARDI, "2026-12-14")
         c["run"]["rodage"] = True
-        r = m.executer(params(), etat_initial(), c)
-        self.assertEqual(r["a_envoyer"], [])
-        self.assertTrue(r["rodage_aurait_notifie"])
-        self.assertTrue(all(e["envoye"] and e.get("rodage") for e in r["etat"]["evenements"]))
+        with self.assertRaises(ValueError):
+            m.executer(params(), etat_initial(), c)
 
 
 # ════════════════════════════════════════════════════════════════════════════

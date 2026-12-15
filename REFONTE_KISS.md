@@ -24,8 +24,8 @@ Aucune donnée personnelle : les éléments propres au portefeuille restent dans
 |---|---|---|---|---|
 | 0 | — | Tests synthétiques (`test_synthetique.py`) et golden master (`attendus/`) | — | non |
 | 1 | rc6 | Corrections B1 (périmètre CTO), B2 (revalorisation multiple), B3 (expositions), B5 (double revalorisation), B4 (éléments personnels) | lot 0 | non, sauf `fiscalite.comptes_titres_ordinaires` s'il manque |
-| 2 | rc7 | Suppression de la compatibilité rc4, de `migrer_v2`, cosmétique | D2 vérifié | non |
-| 5 | rc8 | Fin de la V2 et du rodage : `dd_eur_spx` (D1a), dérive de référence (D4), champs V2 de la dérive de poids, rodage | lot 2 | oui |
+| 2 | rc8 | Suppression de la compatibilité rc4, de `migrer_v2`, cosmétique | D2 vérifié | non |
+| 5 | rc7 | Fin de la V2 et du rodage : `dd_eur_spx` (D1a), dérive de référence (D4), champs V2 de la dérive de poids, rodage | lot 1 (fait avant le lot 2, en attente de D2) | non (voir journal) |
 | 6 | rc9 | Suppression des simulations de décisions (D3) | lot 5 | oui (`simulations_decisions`) |
 | 3 | rc10 | Découpage de `calculer_mesures`, `executer`, lisibilité d'`eval_tranches` (golden master identique) | lot 6 | non |
 | 4 | rc11 | `resultats_vente` → `sortie` (avec `verrouiller_eligible`), helper de publication, état synthétique des tranches, seuils de régime et compte courant en paramètres | lot 3, bloc R6 de `params.json` | oui |
@@ -53,3 +53,7 @@ Les trois listes doivent être vides.
 - 15/12/2026 : décisions consignées ; branche `claude/refonte-kiss` créée.
 - 15/12/2026 : lot 0 — 49 tests synthétiques (dont 3 échecs attendus B1, B2, B3) et golden master de 3 scénarios figés sur rc5.
 - 15/12/2026 : lot 1 (rc6) — B1 périmètre CTO par `fiscalite.comptes_titres_ordinaires` (fonction `comptes_cto`) ; B2 revalorisation cumulée de plusieurs lignes ; B3 expositions fusionnées une fois dans `executer` (signature `diagnostic_complet(fin, params, expos)`) ; B5 une seule revalorisation ; B4 mentions personnelles retirées, périmètre fiscal lu dans `fiscalite.perimetre`. Golden master : seuls la version et le texte du périmètre changent.
+- 15/12/2026 : branche poussée sur GitHub (`claude/refonte-kiss`).
+- 15/12/2026 : lot 5 (rc7), fait avant le lot 2 en attendant D2 — une seule baisse EUR du S&P 500 (`dd_eur_spx_formule_v2`, D1a) : `dd_eur_spx`, `hwm_eur` et les champs `fx`/`eur` des clôtures disparaissent ; régime comparé au dernier état seulement (D4) : `rupture_v2`/`motifs_v2` deviennent `rupture`/`motifs`, `regime.reference` retiré de l'état ; décomposition de dérive sans champs V2 ; rodage supprimé (`run.rodage` refusé). Règles, événements et envois inchangés sur le golden master.
+  - `params.json` : aucune modification obligatoire ; la clé `mesure_observation` de R2 devient inutile (peut rester).
+  - Prompt : retirer `rodage` de la collecte ; lire `regime.rupture`/`regime.motifs` au lieu de `rupture_v2`/`motifs_v2` ; ne plus citer `dd_eur_spx` ni le bandeau de rodage.

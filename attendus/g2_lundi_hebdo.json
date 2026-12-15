@@ -10,7 +10,7 @@
    "seance_comptee": "2026-12-14"
   },
   "derniere_seance_officielle": "2026-12-14",
-  "empreinte": "d2cba3fe0f199d6328a49f7f2eeff9476c5b7f542d4c03fe2249adfd147f8402",
+  "empreinte": "da8ef1d95a05d9be18a15ea1ef777622d3a560c3fa369d3f8fae27f6af14c91a",
   "evenements": [
    {
     "cree_le": "2026-12-14T22:00:00+00:00",
@@ -65,7 +65,7 @@
     "mode": "OFFICIEL",
     "run_id": "test",
     "seance": "2026-12-14",
-    "version_moteur": "3.0.0-rc6"
+    "version_moteur": "3.0.0-rc7"
    }
   ],
   "marche": {
@@ -107,18 +107,11 @@
      },
      {
       "date": "2026-12-14",
-      "eur": 5600.0,
-      "fx": 1.1,
       "ok": true,
       "q": "VALIDE",
       "v": 6160.0
      }
     ],
-    "hwm_eur": {
-     "complet": false,
-     "date": "2026-10-01",
-     "valeur": 6363.636363636
-    },
     "hwm_usd": {
      "complet": true,
      "date": "2026-10-01",
@@ -165,12 +158,6 @@
     },
     "us10y": 4.15,
     "vix": 42.0
-   },
-   "reference": {
-    "brent": 70.0,
-    "date": "2026-06-01",
-    "us10y": 4.0,
-    "vix": 15.0
    }
   },
   "regles": {
@@ -246,7 +233,7 @@
   },
   {
    "id": "E-69bb6e6aaf",
-   "message": "**R2 · Renfort indice — ÉLIGIBLE** (séance du 14/12/2026, réf. E-69bb6e6aaf)\n\n**Verdict :** [[AGENT: une phrase, action conditionnelle, jamais un ordre]]\n\n**Raisonnement**\n- Mesure (formule V2) : −12,00 %\n- Pour comparaison, baisse exacte en EUR : −12,00 %, écart 0,00 pt (la V2 citait une marge de ±0,5 pt).\n- Contrôle de liquidité (information) : LIVRET 7 000 € → 6 000 € après cette tranche, soit 1 000 € par rapport au matelas cible de 5 000 €.\n- [[AGENT: cause, données et sources, niveau de confiance]]\n\n**Action conditionnelle :** [[AGENT: si … alors …, impact en € et en points, fiscalité]]\n\n*Aucun ordre n'a été passé. Analyse, pas conseil réglementé.*",
+   "message": "**R2 · Renfort indice — ÉLIGIBLE** (séance du 14/12/2026, réf. E-69bb6e6aaf)\n\n**Verdict :** [[AGENT: une phrase, action conditionnelle, jamais un ordre]]\n\n**Raisonnement**\n- Mesure (formule V2) : −12,00 %\n- Contrôle de liquidité (information) : LIVRET 7 000 € → 6 000 € après cette tranche, soit 1 000 € par rapport au matelas cible de 5 000 €.\n- [[AGENT: cause, données et sources, niveau de confiance]]\n\n**Action conditionnelle :** [[AGENT: si … alors …, impact en € et en points, fiscalité]]\n\n*Aucun ordre n'a été passé. Analyse, pas conseil réglementé.*",
    "push": "[E-69bb6e6aaf] R2 Renfort indice : ÉLIGIBLE (T1). Aucun ordre passé."
   },
   {
@@ -263,9 +250,9 @@
  "rapport": [
   "**Séance de référence : 14/12/2026** · mode OFFICIEL · patrimoine financier 50 000,00 € · [[AGENT: fraîcheur Finary par établissement]]",
   "",
-  "**Ligne du jour** — ACME 175,00 $ soit 159,09 € (EUR/USD BCE 1,1000) ; poids 31,25 % (Finary 30,00 %) ; distance à 30,0 % : −1,25 pt · S&P 500 : DD_EUR −12,00 % (baisse exacte en EUR, majorant, plus haut EUR incomplet) ; DD_USD −12,00 % ; formule V2 −12,00 % · Prochain : 20/12 (rappel : Fiscalité)",
+  "**Ligne du jour** — ACME 175,00 $ soit 159,09 € (EUR/USD BCE 1,1000) ; poids 31,25 % (Finary 30,00 %) ; distance à 30,0 % : −1,25 pt · S&P 500 : DD_EUR −12,00 % (formule V2) ; DD_USD −12,00 % · Prochain : 20/12 (rappel : Fiscalité)",
   "",
-  "**Régime** — 10 ans US 4,15 % (5 pb vs dernier état ; 15 pb vs 01/06) · Brent 73,0 $ (1,4 % vs dernier état ; 4,3 % vs 01/06) · VIX 42,0 · EUR/USD BCE 1,1000 · Fed : [[AGENT: anticipation du prochain mouvement, source datée]] · **rupture (V2) : VIX franchit 40 (42,0)** · dérive depuis le 01/06 (observation V3) : VIX franchit 40 (42,0)",
+  "**Régime** — 10 ans US 4,15 % (5 pb vs dernier état) · Brent 73,0 $ (1,4 % vs dernier état) · VIX 42,0 · EUR/USD BCE 1,1000 · Fed : [[AGENT: anticipation du prochain mouvement, source datée]] · **rupture : VIX franchit 40 (42,0)**",
   "",
   "**Changé depuis la dernière exécution**",
   "[[AGENT: 5 lignes au plus, à partir de `regles`, `anomalies` et `evenements_crees`]]",
@@ -294,7 +281,7 @@
   "",
   "[[AGENT: reprendre le tableau d'état des règles et les événements de la semaine]]",
   "",
-  "**Régime de marché (V2 §5)** — 10 ans US 4,15 % (5 pb vs dernier état ; 15 pb vs 01/06) · Brent 73,0 $ (1,4 % vs dernier état ; 4,3 % vs 01/06) · VIX 42,0 · EUR/USD BCE 1,1000 · Fed : [[AGENT: anticipation du prochain mouvement, source datée]] · **rupture (V2) : VIX franchit 40 (42,0)** · dérive depuis le 01/06 (observation V3) : VIX franchit 40 (42,0)",
+  "**Régime de marché (V2 §5)** — 10 ans US 4,15 % (5 pb vs dernier état) · Brent 73,0 $ (1,4 % vs dernier état) · VIX 42,0 · EUR/USD BCE 1,1000 · Fed : [[AGENT: anticipation du prochain mouvement, source datée]] · **rupture : VIX franchit 40 (42,0)**",
   "",
   "## C. Diagnostic patrimonial",
   "",
@@ -843,117 +830,6 @@
      }
     }
    },
-   "dd_eur_spx": {
-    "borne": "majorant, plus haut EUR incomplet",
-    "cles_source": [
-     "SPX",
-     "EURUSD"
-    ],
-    "composantes": [
-     {
-      "cle": "SPX",
-      "date_cible": "2026-12-14",
-      "date_retenue": "2026-12-14",
-      "date_seance": "2026-12-14",
-      "drapeaux": [
-       "variation hors bornes de vraisemblance"
-      ],
-      "ecart": 0.0,
-      "qualite": "VALIDE",
-      "sources": [
-       {
-        "date_obs": "2026-12-14",
-        "extraction": "extrait_textuel",
-        "nom": "src_a",
-        "type": "primaire",
-        "url": "https://exemple.invalid/src_a/SPX",
-        "valeur": 6160.0
-       },
-       {
-        "date_obs": "2026-12-14",
-        "extraction": "extrait_textuel",
-        "nom": "src_b",
-        "type": "primaire",
-        "url": "https://exemple.invalid/src_b/SPX",
-        "valeur": 6160.0
-       }
-      ],
-      "valeur": 6160.0,
-      "variation": -0.107246377
-     },
-     {
-      "cle": "EURUSD",
-      "date_cible": "2026-12-14",
-      "date_retenue": "2026-12-14",
-      "date_seance": "2026-12-14",
-      "drapeaux": [],
-      "ecart": 0.0,
-      "qualite": "PROBABLE",
-      "sources": [
-       {
-        "date_obs": "2026-12-14",
-        "extraction": "extrait_textuel",
-        "nom": "BCE",
-        "type": "primaire",
-        "url": "https://exemple.invalid/BCE/EURUSD",
-        "valeur": 1.1
-       }
-      ],
-      "valeur": 1.1
-     },
-     {
-      "cle": "SPX_PLUS_HAUT",
-      "qualite": "VALIDE",
-      "sources": [
-       {
-        "extraction": "extrait_textuel",
-        "type": "primaire"
-       }
-      ]
-     }
-    ],
-    "mesure": "baisse exacte en EUR",
-    "plus_haut_eur": {
-     "complet": false,
-     "date": "2026-10-01",
-     "valeur": 6363.636363636
-    },
-    "plus_haut_usd": {
-     "complet": true,
-     "date": "2026-10-01",
-     "init_verifie": true,
-     "valeur": 7000.0
-    },
-    "qualite": "PROBABLE",
-    "sources": [
-     {
-      "date_obs": "2026-12-14",
-      "extraction": "extrait_textuel",
-      "nom": "src_a",
-      "type": "primaire",
-      "url": "https://exemple.invalid/src_a/SPX",
-      "valeur": 6160.0
-     },
-     {
-      "date_obs": "2026-12-14",
-      "extraction": "extrait_textuel",
-      "nom": "src_b",
-      "type": "primaire",
-      "url": "https://exemple.invalid/src_b/SPX",
-      "valeur": 6160.0
-     },
-     {
-      "date_obs": "2026-12-14",
-      "extraction": "extrait_textuel",
-      "nom": "BCE",
-      "type": "primaire",
-      "url": "https://exemple.invalid/BCE/EURUSD",
-      "valeur": 1.1
-     }
-    ],
-    "valeur": -0.12,
-    "valeur_eur": 5600.0
-   },
    "dd_eur_spx_formule_v2": {
     "cles_source": [
      "SPX",
@@ -1351,12 +1227,8 @@
     "us10y": 4.15,
     "vix": 42.0
    },
-   "derive_v3": true,
    "eurusd": 1.1,
-   "motifs_v2": [
-    "VIX franchit 40 (42,0)"
-   ],
-   "motifs_v3": [
+   "motifs": [
     "VIX franchit 40 (42,0)"
    ],
    "precedent": {
@@ -1365,13 +1237,7 @@
     "us10y": 4.1,
     "vix": 16.0
    },
-   "reference": {
-    "brent": 70.0,
-    "date": "2026-06-01",
-    "us10y": 4.0,
-    "vix": 15.0
-   },
-   "rupture_v2": true
+   "rupture": true
   },
   "regles": {
    "R1": {
@@ -1480,8 +1346,6 @@
     "verifications": []
    }
   },
-  "rodage": false,
-  "rodage_aurait_notifie": [],
   "sans_etat": false,
   "seance_non_traitee": false,
   "seances_integrees": {},
@@ -1658,6 +1522,6 @@
    }
   },
   "verifications_requises": [],
-  "version_moteur": "3.0.0-rc6"
+  "version_moteur": "3.0.0-rc7"
  }
 }

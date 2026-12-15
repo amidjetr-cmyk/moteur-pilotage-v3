@@ -20,7 +20,8 @@ python3 -I moteur_v3.py controle-bloc --fichier sortie/etat.json --h <h>  # cont
 - Toujours épingler un **commit** (jamais une branche) et vérifier l'empreinte SHA-256 avant exécution.
 - Commandes : `selftest`, `version`, `calendrier`, `executer`, `verifier-etat`, `migrer-v2`, `empreinte-params`, `verifier-rapport`, `contenu-bloc`, `controle-bloc`.
 - L'état est écrit en ASCII pur et scellé par une empreinte SHA-256 de son contenu : une recopie fautive est détectée à la lecture suivante.
-- Notifications : chaque événement porte un booléen `envoye`. `executer` le passe à vrai en remettant l'événement dans `a_envoyer` (un seul envoi ; un échec se retente dans la même exécution). En rodage, il est vrai dès la création : rien n'est rattrapé au passage en production.
+- Notifications : chaque événement porte un booléen `envoye`. `executer` le passe à vrai en remettant l'événement dans `a_envoyer` (un seul envoi ; un échec se retente dans la même exécution). Le rodage n'existe plus depuis rc7 : une collecte avec `run.rodage` est refusée.
+- Baisse du S&P 500 en EUR : une seule mesure, `dd_eur_spx_formule_v2` (formule V2). Régime : comparaison au dernier état seulement (`regime.rupture`, `regime.motifs`).
 - Une seule sauvegarde (N−1). Un état antérieur à rc5 est converti au chargement, sans être invalidé.
 - `executer` refuse des paramètres dont l'empreinte diffère de celle annoncée par le prompt.
 

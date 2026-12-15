@@ -38,7 +38,7 @@ import statistics
 import sys
 from zoneinfo import ZoneInfo
 
-VERSION = "3.0.0-rc6"
+VERSION = "3.0.0-rc7"
 SCHEMA_ETAT = "etat-pilotage-v3"
 VERSION_SCHEMA_ETAT = "3.1.0"      # 3.1 : booléen envoye, plus d'archives ni de performance (3.0 lu et converti)
 SCHEMA_PARAMS = "params-pilotage-v3"
@@ -621,17 +621,14 @@ def titres_a_acheter(valeur, cours, poids_cible, denominateur, financement_hors_
 
 def decomposer_derive_poids(v0, r0, v1, r1) -> dict:
     """Décomposition exacte (Shapley) de la variation du poids w = V / (V + R)
-    entre l'effet de la ligne et l'effet du reste du patrimoine.
-    La V2 donnait w(V1,R0) et w(V0,R1), dont les écarts ne s'additionnent pas."""
+    entre l'effet de la ligne et l'effet du reste du patrimoine."""
     def w(v, r):
         return v / (v + r)
     total = w(v1, r1) - w(v0, r0)
     ligne = 0.5 * ((w(v1, r0) - w(v0, r0)) + (w(v1, r1) - w(v0, r1)))
     reste = 0.5 * ((w(v0, r1) - w(v0, r0)) + (w(v1, r1) - w(v1, r0)))
     return {"poids_initial": w(v0, r0), "poids_final": w(v1, r1), "variation": total,
-            "effet_ligne": ligne, "effet_reste": reste,
-            "v2_seule_ligne": w(v1, r0), "v2_seul_reste": w(v0, r1),
-            "residu_v2": total - ((w(v1, r0) - w(v0, r0)) + (w(v0, r1) - w(v0, r0)))}
+            "effet_ligne": ligne, "effet_reste": reste}
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -919,10 +916,10 @@ def economie_recolte_moins_value(moins_value_latente, base_avant, taux_global) -
 # ════════════════════════════════════════════════════════════════════════════
 # Chaque événement porte un booléen `envoye` : vrai quand il ne reste rien à envoyer.
 # - événement non notifié : vrai dès la création ;
-# - production : faux à la création, vrai dès qu'executer le remet à l'agent dans
-#   `a_envoyer` (un seul envoi ; un échec se retente dans la même exécution) ;
-# - rodage : vrai dès la création, avec `rodage` = vrai. La V2 étant officielle, rien
-#   d'accumulé pendant le rodage n'est envoyé au passage en production.
+# - événement notifié : faux à la création, vrai dès qu'executer le remet à l'agent dans
+#   `a_envoyer` (un seul envoi ; un échec se retente dans la même exécution).
+# Les événements créés pendant le rodage (jusqu'à rc6) portent `rodage` = vrai et sont
+# déjà marqués envoyés : rien n'est rattrapé.
 # Un événement resté en attente (état antérieur à rc5) n'est proposé qu'une fois, et
 # seulement s'il a au plus FENETRE_ENVOI_JOURS jours : pas de rattrapage massif.
 
@@ -1473,11 +1470,9 @@ def evaluer_regles(params_regles: dict, etats: dict, ctx: dict) -> dict:
 # 12. Régime de marché
 # ════════════════════════════════════════════════════════════════════════════
 
-def rupture_regime(courant: dict, precedent: dict | None, reference: dict | None, seuils: dict) -> dict:
+def rupture_regime(courant: dict, precedent: dict | None, seuils: dict) -> dict:
     """Règle V2 (validée) : comparaison au DERNIER ÉTAT — 10 ans ±25 pb, Brent ±15 %,
-    VIX franchissant 40 (à la hausse) ou 20 (à la baisse).
-    Contrôle V3 (observation) : mêmes seuils contre l'état de RÉFÉRENCE ancré,
-    pour détecter une dérive graduelle que la comparaison quotidienne ne voit pas."""
+    VIX franchissant 40 (à la hausse) ou 20 (à la baisse)."""
     def comparer(a, b):
         motifs = []
         if not a or not b:
@@ -1492,9 +1487,8 @@ def rupture_regime(courant: dict, precedent: dict | None, reference: dict | None
             if b["vix"] >= seuils["vix_bas"] > a["vix"]:
                 motifs.append(f"VIX repasse sous {seuils['vix_bas']} ({fmt_nombre(a['vix'], 1)})")
         return motifs
-    v2 = comparer(courant, precedent)
-    v3 = comparer(courant, reference)
-    return {"rupture_v2": bool(v2), "motifs_v2": v2, "derive_v3": bool(v3), "motifs_v3": v3}
+    motifs = comparer(courant, precedent)
+    return {"rupture": bool(motifs), "motifs": motifs}
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1828,33 +1822,20 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
         nouvelles[cle] = ajout
     mes["_seances_integrees"] = integrees
     fx = valid.get("EURUSD", {})
-    # S&P 500 : plus hauts USD et EUR (incrémentaux), formule V2 (fait foi pour R2), mesure exacte (observation)
+    # S&P 500 : plus haut USD (incrémental) et baisse en EUR selon la formule V2, qui fait foi pour R2
     spx = valid.get("SPX", {})
     m = nouveaux_marche.setdefault("SPX", {})
+    m.pop("hwm_eur", None)              # plus haut EUR : retiré en rc7 (une seule mesure de baisse en EUR)
     ph = m.get("plus_haut_verifie")
     if ph and ph.get("init_verifie") and ph.get("valeur"):
         hu = m.get("hwm_usd") or {}
         if not hu.get("valeur") or ph["valeur"] > hu["valeur"] + 1e-9 or not hu.get("init_verifie"):
             m["hwm_usd"] = {"valeur": ph["valeur"], "date": ph["date"], "complet": True, "init_verifie": True}
-            fxp, _ = fixing_a_date(fixings, lire_date(ph["date"]))
-            he = m.get("hwm_eur") or {}
-            if fxp and (not he.get("valeur") or ph["valeur"] / fxp > he["valeur"]):
-                m["hwm_eur"] = {"valeur": ph["valeur"] / fxp, "date": ph["date"], "complet": False,
-                                "note": "plus haut EUR ≥ valeur EUR du plus haut USD"}
     for x, vx, qx in nouvelles.get("SPX", []):
-        fx_x, _ = fixing_a_date(fixings, lire_date(x))
-        if fx_x:
-            for c in m.get("clotures", []):
-                if c["date"] == x:
-                    c.update({"fx": fx_x, "eur": vx / fx_x})
-        if not qualite_suffit_pour_transition(qx):
-            continue
-        m["hwm_usd"] = maj_plus_haut(m.get("hwm_usd"), x, vx)
-        if fx_x:
-            m["hwm_eur"] = maj_plus_haut(m.get("hwm_eur"), x, vx / fx_x)
+        if qualite_suffit_pour_transition(qx):
+            m["hwm_usd"] = maj_plus_haut(m.get("hwm_usd"), x, vx)
     if spx.get("valeur") is not None and fx.get("valeur") is not None and m.get("hwm_usd"):
-        hwm_usd, hwm_eur = m["hwm_usd"], m.get("hwm_eur") or {}
-        eurv = spx["valeur"] / fx["valeur"]
+        hwm_usd = m["hwm_usd"]
         q = qualite_combinee(spx, fx)
         src = spx.get("sources", []) + fx.get("sources", [])
         mes["dd_usd_spx"] = {"valeur": drawdown(spx["valeur"], max(hwm_usd["valeur"], spx["valeur"])),
@@ -1873,14 +1854,6 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
         else:
             mes["dd_eur_spx_formule_v2"] = {"valeur": None, "qualite": "MANQUANTE",
                                             "note": f"fixing BCE du {hwm_usd['date']} (date du plus haut) inconnu"}
-        if hwm_eur.get("valeur"):
-            mes["dd_eur_spx"] = {"valeur": drawdown(eurv, max(hwm_eur["valeur"], eurv)), "qualite": qualite_combinee(spx, fx, comp_ph),
-                                 "sources": src,
-                                 "borne": "majorant, plus haut EUR incomplet" if not hwm_eur.get("complet") else "exact",
-                                 "cles_source": ["SPX", "EURUSD"] + ([] if hwm_usd.get("init_verifie") else ["SPX_PLUS_HAUT"]),
-                                 "composantes": [spx, fx, comp_ph],
-                                 "plus_haut_eur": hwm_eur, "plus_haut_usd": hwm_usd, "valeur_eur": eurv,
-                                 "mesure": "baisse exacte en EUR"}
     # Drawdown des instruments suivis en plus haut historique (paramètre suivi_plus_haut) : mesure dd_<clé>
     for cle, d in instr.items():
         if not d.get("suivi_plus_haut"):
@@ -2268,8 +2241,7 @@ def composer_notifications(params: dict, res: dict) -> list:
     (écran verrouillé). Message : chiffres du moteur + marqueurs pour l'agent."""
     out = []
     regles = params.get("regles", {})
-    rodage = bool(res.get("rodage"))
-    for e in (res.get("rodage_aurait_notifie", []) if rodage else res.get("a_envoyer", [])):
+    for e in res.get("a_envoyer", []):
         rid = e["regle"]
         p = regles.get(rid, {})
         lib = p.get("libelle", rid)
@@ -2283,7 +2255,7 @@ def composer_notifications(params: dict, res: dict) -> list:
                 "DONNEE_CRITIQUE_MANQUANTE": f"Donnée critique manquante 2 jours de suite : {e['detail']}.",
                 "LIGNE_INTERDITE": f"{rid} : ligne interdite détectée ({e['detail']}).",
                 "VEILLE": f"{rid} {lib} : veille déclenchée ({e['detail'][:60]})."}.get(e["type"], f"{rid} : {e['type']}")
-        push = ("[RODAGE, non envoyé] " if rodage else "") + f"[{e['id']}] " + push
+        push = f"[{e['id']}] " + push
         corps = [f"**{rid} · {lib} — {LIBELLES_ETATS.get(e['type'], e['type'].replace('_', ' '))}** (séance du {fmt_date(e['seance'])}, réf. {e['id']})",
                  "", "**Verdict :** [[AGENT: une phrase, action conditionnelle, jamais un ordre]]", "",
                  "**Raisonnement**"]
@@ -2292,18 +2264,10 @@ def composer_notifications(params: dict, res: dict) -> list:
             nom = (mes.get(p.get("mesure", "")) or {}).get("mesure")
             corps.append(f"- Mesure{' (' + nom + ')' if nom else ''} : {fmt_pct(r['valeur'])}"
                          + (f" ; seuil {fmt_pct(r.get('seuil'))}" if r.get("seuil") else ""))
-            comp = mes.get(p.get("mesure_observation", "")) or {}
-            if comp.get("valeur") is not None:
-                borne = (mes.get(p.get("mesure", "")) or {}).get("borne")
-                corps.append(f"- Pour comparaison, {comp.get('mesure', 'autre mesure')} : {fmt_pct(comp['valeur'])}, écart "
-                             f"{fmt_nombre((r['valeur'] - comp['valeur']) * 100, 2)} pt (la V2 citait une marge de ±0,5 pt)"
-                             + (f" ; mesure de la règle : {borne}." if borne else "."))
         der = (mes.get(p.get("mesure", "")) or {}).get("derive") if p.get("type") == "seuil_poids" else None
         if der:
             corps.append(f"- Dérive depuis le {fmt_date(der['depuis'], False)} : {fmt_nombre(der['variation'] * 100, 2)} pt, dont ligne "
-                         f"{fmt_nombre(der['effet_ligne'] * 100, 2)} pt et reste du patrimoine {fmt_nombre(der['effet_reste'] * 100, 2)} pt. "
-                         f"Poids si seule la ligne avait bougé : {fmt_pct(der['v2_seule_ligne'])} ; si seul le reste avait bougé : "
-                         f"{fmt_pct(der['v2_seul_reste'])}.")
+                         f"{fmt_nombre(der['effet_ligne'] * 100, 2)} pt et reste du patrimoine {fmt_nombre(der['effet_reste'] * 100, 2)} pt.")
             if der["cause"] == "reste du patrimoine" and der["effet_reste"] > 0:
                 corps.append("- Cause : la dérive vient surtout du reste du patrimoine ; la vente est optionnelle (V2).")
         for t in r.get("tranches", []) if e["type"] in ("ELIGIBLE", "TOUCHE_GELE") else []:
@@ -2401,6 +2365,8 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
     """Pipeline complet d'une exécution. Ne modifie pas ses arguments."""
     params = charger_params(params)
     run = collecte["run"]
+    if run.get("rodage"):     # le rodage n'existe plus : refuser plutôt que se mettre à envoyer sans le dire
+        raise ValueError("run.rodage n'est plus pris en charge depuis rc7 : le retirer de la collecte")
     maintenant = lire_instant(run["maintenant"])
     etat0, origine = restaurer(copy.deepcopy(etat_prec) if etat_prec else None, sauvegardes or [])
     etat0, etat_normalise = normaliser_etat(etat0)       # état antérieur à rc5 : mis au format, rescellé
@@ -2463,11 +2429,9 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
         reg_cour[k] = v.get("valeur") if v.get("qualite") not in ("MANQUANTE", "REJETEE", "DIVERGENTE", "DOUTEUSE") else None
     reg_cour["date"] = seance
     reg_prec = (etat0.get("regime") or {}).get("dernier")
-    reg = rupture_regime(reg_cour, reg_prec,
-                         (etat0.get("regime") or {}).get("reference"), params.get("regime", {}).get("seuils", {
-                             "us10y_pb": 25, "brent_pct": 0.15, "vix_haut": 40, "vix_bas": 20}))
-    reg.update({"courant": reg_cour, "precedent": reg_prec, "reference": (etat0.get("regime") or {}).get("reference"),
-                "eurusd": (valid.get("EURUSD") or {}).get("valeur")})
+    reg = rupture_regime(reg_cour, reg_prec, params.get("regime", {}).get("seuils", {
+        "us10y_pb": 25, "brent_pct": 0.15, "vix_haut": 40, "vix_bas": 20}))
+    reg.update({"courant": reg_cour, "precedent": reg_prec, "eurusd": (valid.get("EURUSD") or {}).get("valeur")})
     # Événements et boîte d'envoi
     nouveaux = []
     ecrire = mode["mode"] in ("OFFICIEL", "RATTRAPAGE", "ALLEGE")
@@ -2480,9 +2444,9 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
                    "type": ev["type"], "detail": ev.get("detail", ""), "seance": seance,
                    "notifier": notif, "cree_le": maintenant.isoformat()}
             nouveaux.append(evt)
-    if reg["rupture_v2"]:
+    if reg["rupture"]:
         nouveaux.append({"id": cle_evenement("REGIME", "RUPTURE_REGIME", seance), "regle": "§5",
-                         "type": "RUPTURE_REGIME", "detail": " ; ".join(reg["motifs_v2"]), "seance": seance,
+                         "type": "RUPTURE_REGIME", "detail": " ; ".join(reg["motifs"]), "seance": seance,
                          "notifier": True, "cree_le": maintenant.isoformat()})
     for cle in alertes_donnees:
         nouveaux.append({"id": cle_evenement("DONNEES", "DONNEE_CRITIQUE_MANQUANTE", seance, cle), "regle": "§2",
@@ -2492,12 +2456,9 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
         for e in nouveaux:
             e["sans_etat"] = True
     crees = []
-    rodage = bool(run.get("rodage"))      # rodage parallèle : rien n'est envoyé, la V2 reste officielle
     a_envoyer = []
     if ecrire:
         for e in nouveaux:
-            if rodage:
-                e = dict(e, envoye=True, rodage=True)        # réputé traité par la V2 (section 10)
             ev, cree = ajouter_evenement(etat, e)
             if cree:
                 crees.append(ev["id"])
@@ -2533,7 +2494,7 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
                 dernier.setdefault("dates", {})
                 dernier["dates"] = dict(dernier.get("dates") or {}, **{k: seance})
         dernier["date"] = seance if any(reg_cour.get(k) is not None for k in ("us10y", "brent", "vix")) else dernier0.get("date")
-        etat["regime"] = {"reference": (etat0.get("regime") or {}).get("reference"), "dernier": dernier}
+        etat["regime"] = {"dernier": dernier}
         if fin:
             suivis = {p.get("compte_source") for p in params.get("regles", {}).values() if p.get("compte_source")}
             suivis.add((params.get("liquidite") or {}).get("compte_matelas"))
@@ -2555,8 +2516,7 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
                                                     "evenements_crees": crees, "version_moteur": VERSION})
         etat["journal_runs"] = etat["journal_runs"][-JOURNAL_RUNS_MAX:]
         purger_evenements(etat, seance)
-        if not rodage:
-            a_envoyer = prendre_a_envoyer(etat, seance)    # marqués envoyés avant le scellement
+        a_envoyer = prendre_a_envoyer(etat, seance)    # marqués envoyés avant le scellement
         sceller(etat)
     verifs = [v for r in resultats.values() for v in r.get("verifications", [])]
     for cle in params.get("donnees_critiques", []):
@@ -2576,14 +2536,12 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
     complet = None
     if fin and (mode["hebdomadaire"] or run.get("forcer_hebdomadaire")):
         complet = diagnostic_complet(fin_rev, params, expos)
-    aurait_notifie = [e for e in (etat if ecrire else etat0).get("evenements", [])
-                      if rodage and e["id"] in crees and e.get("notifier")]
     return {"version_moteur": VERSION, "mode": mode, "origine_etat": origine, "sans_etat": sans_etat,
             "mesures": mesures, "validations": valid, "regles": resultats, "regime": reg,
             "initialisations": initialisations, "diagnostic_complet": complet, "actions_chiffrees": actions,
             "seances_integrees": seances_integrees, "seance_non_traitee": seance_vide,
             "anomalies": anomalies, "verifications_requises": verifs, "diagnostic": diag, "fiscalite_annee": fiscalite,
-            "evenements_crees": crees, "a_envoyer": a_envoyer, "rodage": rodage, "rodage_aurait_notifie": aurait_notifie,
+            "evenements_crees": crees, "a_envoyer": a_envoyer,
             "etat": etat if ecrire else etat0, "etat_modifie": ecrire or etat_normalise, "etat_normalise": etat_normalise,
             "sauvegardes": [etat0] if ecrire and not sans_etat else (sauvegardes or [])[:1]}
 
@@ -2623,17 +2581,16 @@ def ligne_etat_regle(rid, p, r, mesures=None):
 
 
 def ligne_regime(reg: dict) -> str:
-    """Panneau de régime (V2 §5) : valeurs du jour, écart au dernier état et au contexte de référence."""
-    c, p, ref = reg.get("courant") or {}, reg.get("precedent") or {}, reg.get("reference") or {}
+    """Panneau de régime (V2 §5) : valeurs du jour et écart au dernier état."""
+    c, p = reg.get("courant") or {}, reg.get("precedent") or {}
     if not c:
         return ""
+
     def ecart(k, unite):
-        out = []
-        for nom, b in (("dernier état", p), (fmt_date(ref.get("date"), False) if ref.get("date") else "référence", ref)):
-            if c.get(k) is not None and b.get(k) is not None:
-                out.append(f"{fmt_nombre((c[k] - b[k]) * 100, 0)} pb vs {nom}" if unite == "pb"
-                           else f"{fmt_pct(c[k] / b[k] - 1, 1)} vs {nom}")
-        return f" ({' ; '.join(out)})" if out else ""
+        if c.get(k) is None or p.get(k) is None:
+            return ""
+        return (f" ({fmt_nombre((c[k] - p[k]) * 100, 0)} pb vs dernier état)" if unite == "pb"
+                else f" ({fmt_pct(c[k] / p[k] - 1, 1)} vs dernier état)")
     morceaux = [f"10 ans US {fmt_nombre(c.get('us10y'), 2)} %{ecart('us10y', 'pb')}" if c.get("us10y") is not None else "10 ans US non relevé",
                 f"Brent {fmt_nombre(c.get('brent'), 1)} ${ecart('brent', '%')}" if c.get("brent") is not None else "Brent non relevé",
                 f"VIX {fmt_nombre(c.get('vix'), 1)}" if c.get("vix") is not None else "VIX non relevé"]
@@ -2641,10 +2598,7 @@ def ligne_regime(reg: dict) -> str:
         morceaux.append(f"EUR/USD BCE {fmt_nombre(reg['eurusd'], 4)}")
     morceaux.append("Fed : [[AGENT: anticipation du prochain mouvement, source datée]]")
     txt = " · ".join(morceaux)
-    txt += (" · **rupture (V2) : " + " ; ".join(reg["motifs_v2"]) + "**") if reg.get("rupture_v2") else " · pas de rupture (V2)"
-    if reg.get("derive_v3"):
-        txt += (f" · dérive depuis le {fmt_date(ref.get('date'), False)}" if ref.get("date") else " · dérive depuis la référence") \
-            + " (observation V3) : " + " ; ".join(reg["motifs_v3"])
+    txt += (" · **rupture : " + " ; ".join(reg["motifs"]) + "**") if reg.get("rupture") else " · pas de rupture"
     return txt
 
 
@@ -2652,13 +2606,6 @@ def rapport_quotidien(params: dict, res: dict) -> str:
     params = charger_params(params)
     m = res["mode"]
     fin = res.get("diagnostic", {})
-    if res.get("rodage"):
-        aurait = res.get("rodage_aurait_notifie") or []
-        bandeau = ("**RODAGE — aucune notification envoyée ; la V2 reste officielle.** La V3 aurait notifié : "
-                   + ("; ".join(f"{e['regle']} {LIBELLES_ETATS.get(e['type'], e['type'])} ({e['detail'][:40]})" for e in aurait)
-                      if aurait else "rien") + ". [[AGENT: comparaison avec l'exécution V2 du jour]]")
-    else:
-        bandeau = None
     tete = (f"**Séance de référence : {fmt_date(m['seance_cible'])}** · mode {m['mode']}"
             f"{' · données J-1' if m['donnees_j_moins_1'] else ''}"
             f"{' · SANS ÉTAT' if res['sans_etat'] else ''} · patrimoine financier "
@@ -2674,11 +2621,10 @@ def rapport_quotidien(params: dict, res: dict) -> str:
         jour.append(f"{r1['instrument']} {fmt_nombre(cours.get('valeur'))} $ soit {fmt_nombre(d['cours_eur'])} € (EUR/USD BCE "
                     f"{fmt_nombre(fxv.get('valeur'), 4)}) ; poids {fmt_pct(mm['valeur'])} (Finary {fmt_pct(d['poids_finary'])}) ; "
                     f"distance à {fmt_pct(r1['seuil'], 1)} : {fmt_pt(r1['seuil'] - mm['valeur'])}")
-    dd = mes.get("dd_eur_spx") or {}
-    v2 = (mes.get("dd_eur_spx_formule_v2") or {}).get("valeur")
+    dd = mes.get("dd_eur_spx_formule_v2") or {}
     if dd.get("valeur") is not None:
-        jour.append(f"S&P 500 : DD_EUR {fmt_pct(dd['valeur'])} (baisse exacte en EUR, {dd.get('borne', '')}) ; "
-                    f"DD_USD {fmt_pct(mes.get('dd_usd_spx', {}).get('valeur'))}" + (f" ; formule V2 {fmt_pct(v2)}" if v2 is not None else ""))
+        jour.append(f"S&P 500 : DD_EUR {fmt_pct(dd['valeur'])} (formule V2) ; "
+                    f"DD_USD {fmt_pct(mes.get('dd_usd_spx', {}).get('valeur'))}")
     prochains = [rr["prochain"] for rr in res["regles"].values() if rr.get("prochain")]
     if prochains:
         d0 = min(x["date"] for x in prochains)
@@ -2697,7 +2643,7 @@ def rapport_quotidien(params: dict, res: dict) -> str:
         if sans:
             txt += f"Séance(s) sans clôtures datées : {', '.join(fmt_date(d, False) for d in sans)} ; plus hauts et variations possiblement incomplets. "
         rattrapage = [txt + "Règles évaluées sur la séance cible seulement (aucun relevé Finary daté des séances manquées).", ""]
-    lignes = ([bandeau, ""] if bandeau else []) + [tete, ""] + (["**Ligne du jour** — " + " · ".join(jour), ""] if jour else []) + rattrapage + (
+    lignes = [tete, ""] + (["**Ligne du jour** — " + " · ".join(jour), ""] if jour else []) + rattrapage + (
         ["**Régime** — " + regime, ""] if regime else []) + ["**Changé depuis la dernière exécution**",
               "[[AGENT: 5 lignes au plus, à partir de `regles`, `anomalies` et `evenements_crees`]]", "",
               "| Règle | Valeur | Seuil | Distance | Statut |", "| --- | --- | --- | --- | --- |"]
