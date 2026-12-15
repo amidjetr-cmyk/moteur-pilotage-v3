@@ -18,12 +18,12 @@ python3 -I moteur_v3.py controle-bloc --fichier sortie/etat.json --h <h>  # cont
 
 - Bibliothèque standard Python 3.10+ seulement ; aucun accès réseau.
 - Toujours épingler un **commit** (jamais une branche) et vérifier l'empreinte SHA-256 avant exécution.
-- Commandes : `selftest`, `version`, `calendrier`, `executer`, `verifier-etat`, `migrer-v2`, `empreinte-params`, `verifier-rapport`, `contenu-bloc`, `controle-bloc`.
+- Commandes : `selftest`, `version`, `calendrier`, `executer`, `verifier-etat`, `empreinte-params`, `verifier-rapport`, `contenu-bloc`, `controle-bloc`.
 - L'état est écrit en ASCII pur et scellé par une empreinte SHA-256 de son contenu : une recopie fautive est détectée à la lecture suivante.
 - Notifications : chaque événement porte un booléen `envoye`. `executer` le passe à vrai en remettant l'événement dans `a_envoyer` (un seul envoi ; un échec se retente dans la même exécution). Le rodage n'existe plus depuis rc8 : une collecte avec `run.rodage` est refusée.
 - Baisse du S&P 500 en EUR : une seule mesure, `dd_eur_spx` (baisse exacte, D8) ; la formule V2 est retirée. Régime : comparaison au dernier état seulement (`regime.rupture`, `regime.motifs`).
 - Plus de simulations de décisions dans le diagnostic hebdomadaire (`simulations_decisions` est ignoré).
-- Une seule sauvegarde (N−1). Un état antérieur à rc5 est converti au chargement, sans être invalidé.
+- Une seule sauvegarde (N−1). Depuis rc9, un état au format antérieur à rc5 (événements avec `statut`) n'est plus converti : il est invalide et la sauvegarde ou l'état vide prend le relais. La commande `migrer-v2` est supprimée.
 - `executer` refuse des paramètres dont l'empreinte diffère de celle annoncée par le prompt.
 
 ## Tests

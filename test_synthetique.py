@@ -424,6 +424,12 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(r2["a_envoyer"], [])
         self.assertFalse(r2["etat_modifie"])
 
+    def test_ancien_format_rejete(self):
+        """rc9 ne convertit plus les statuts rc4 : un tel état est invalide, la sauvegarde prend le relais."""
+        e = etat_initial()
+        e["evenements"] = [{"id": "E-1", "statut": "ENVOYE"}]
+        self.assertFalse(m.verifier_etat(e)["ok"])
+
     def test_evenement_envoye_une_seule_fois(self):
         r1 = m.executer(params(), etat_initial(), collecte(MARDI, "2026-12-14", dd_spx=-0.12))
         self.assertIn("ELIGIBLE", [e["type"] for e in r1["a_envoyer"]])

@@ -20,7 +20,6 @@ Commandes
                   scénarios, notifications, nouvel état, brouillon de rapport
                   (les notifications remises dans a_envoyer sont marquées envoyées)
   verifier-etat   contrôle d'intégrité et de schéma d'un état
-  migrer-v2       construit l'état V3 initial à partir d'un extrait du journal V2
   contenu-bloc    chaîne JSON du bloc d'état, prête à coller dans l'appel d'écriture du journal
   controle-bloc   contrôle de l'écriture par l'empreinte courte renvoyée par le document
   version         affiche la version et l'empreinte du fichier
@@ -38,7 +37,7 @@ import statistics
 import sys
 from zoneinfo import ZoneInfo
 
-VERSION = "3.0.0-rc8"
+VERSION = "3.0.0-rc9"
 SCHEMA_ETAT = "etat-pilotage-v3"
 VERSION_SCHEMA_ETAT = "3.1.0"      # 3.1 : booléen envoye, plus d'archives ni de performance (3.0 lu et converti)
 SCHEMA_PARAMS = "params-pilotage-v3"
@@ -875,10 +874,8 @@ def economie_recolte_moins_value(moins_value_latente, base_avant, taux_global) -
 # - événement non notifié : vrai dès la création ;
 # - événement notifié : faux à la création, vrai dès qu'executer le remet à l'agent dans
 #   `a_envoyer` (un seul envoi ; un échec se retente dans la même exécution).
-# Les événements créés pendant le rodage (jusqu'à rc6) portent `rodage` = vrai et sont
-# déjà marqués envoyés : rien n'est rattrapé.
-# Un événement resté en attente (état antérieur à rc5) n'est proposé qu'une fois, et
-# seulement s'il a au plus FENETRE_ENVOI_JOURS jours : pas de rattrapage massif.
+# Un événement resté en attente (échec d'envoi) n'est proposé qu'une fois, et seulement
+# s'il a au plus FENETRE_ENVOI_JOURS jours : pas de rattrapage massif.
 
 FENETRE_ENVOI_JOURS = 5
 RETENTION_EVENEMENTS_JOURS = 30
@@ -1485,78 +1482,17 @@ def verifier_etat(etat: dict) -> dict:
     if "empreinte" in etat and etat["empreinte"] != empreinte(etat):
         erreurs.append("empreinte invalide : état modifié ou mal recopié")
     for e in etat.get("evenements", []):
-        if not isinstance(e.get("envoye"), bool) and e.get("statut") not in STATUTS_RC4:
-            erreurs.append(f"événement {e.get('id')} : ni booléen envoye ni statut rc4 connu")
+        if not isinstance(e.get("envoye"), bool):
+            erreurs.append(f"événement {e.get('id')} : `envoye` n'est pas un booléen")
     return {"ok": not erreurs, "erreurs": erreurs}
 
 
-# États antérieurs à rc5 : clés abandonnées et statuts d'événement (RODAGE compris,
-# que rc4 écrivait sans le reconnaître ensuite).
-CLES_RETIREES = ("performance", "archives_evenements", "flux", "fiscalite", "verrou")
-STATUTS_RC4 = {"EN_ATTENTE", "ENVOYE", "ECHEC", "ACQUITTE", "ABANDONNE", "RODAGE"}
-STATUTS_RC4_TRAITES = {"ENVOYE", "ACQUITTE", "ABANDONNE", "RODAGE"}
-
-
-def normaliser_etat(etat: dict) -> tuple:
-    """Met au format courant un état valide, sans le rendre invalide : retire les clés
-    abandonnées, borne journal_runs, remplace le statut de chaque événement par `envoye`
-    (ENVOYE, ACQUITTE, ABANDONNE, RODAGE → vrai ; EN_ATTENTE, ECHEC → faux s'il est
-    notifié), puis rescelle. Renvoie (état, modifié). Sans effet sur un état déjà au format."""
-    e = copy.deepcopy(etat)
-    for k in CLES_RETIREES:
-        e.pop(k, None)
-    e["journal_runs"] = list(e.get("journal_runs") or [])[-JOURNAL_RUNS_MAX:]
-    for ev in e.get("evenements", []):
-        statut = ev.pop("statut", None)
-        for k in ("tentatives", "canaux", "envoye_le", "acquitte_le"):
-            ev.pop(k, None)
-        if not isinstance(ev.get("envoye"), bool):
-            ev["envoye"] = statut in STATUTS_RC4_TRAITES or not ev.get("notifier")
-        if statut == "RODAGE":
-            ev["rodage"] = True
-    e["version_schema"] = VERSION_SCHEMA_ETAT
-    sceller(e)
-    return e, e["empreinte"] != etat.get("empreinte")
-
-
 def restaurer(etat_courant, sauvegardes: list) -> tuple:
-    """Premier état valide : courant, puis sauvegarde N−1 ; sinon état vide. Une seule
-    sauvegarde est écrite ; une liste plus longue (état antérieur à rc5) est lue en entier."""
+    """Premier état valide : courant, puis sauvegarde N−1 ; sinon état vide."""
     for i, e in enumerate([etat_courant] + list(sauvegardes or [])):
         if e is not None and verifier_etat(e)["ok"]:
             return e, ("courant" if i == 0 else f"sauvegarde N−{i}")
     return etat_vide(), "état vide (mode sans état)"
-
-
-def migrer_v2(x: dict) -> dict:
-    """État V3 initial à partir des valeurs du journal V2 (saisies telles quelles)."""
-    e = etat_vide()
-    e.pop("empreinte", None)
-    e["derniere_seance_officielle"] = x.get("seance_reference")
-    e["origine"] = {"source": "journal V2", "lu_le": x.get("lu_le"), "revision_doc": x.get("revision_doc")}
-    spx = x["spx"]
-    e["marche"]["SPX"] = {
-        "hwm_usd": {"valeur": spx["plus_haut_usd"], "date": spx["date_plus_haut"], "complet": False,
-                    "qualite": spx.get("qualite_plus_haut", "PROBABLE"), "note": spx.get("note_plus_haut")},
-        "hwm_eur": {"valeur": spx["plus_haut_usd"] / spx["fx_plus_haut"], "date": spx["date_plus_haut"],
-                    "complet": False, "note": "initialisé au plus haut USD ; série EUR à reconstituer"},
-        "clotures": [{"date": x["seance_reference"], "usd": spx["cloture"], "fx": spx["fx_jour"],
-                      "eur": spx["cloture"] / spx["fx_jour"]}]}
-    e["marche"]["EURUSD"] = {"fixings": {spx["date_plus_haut"]: spx["fx_plus_haut"], x["seance_reference"]: spx["fx_jour"]}}
-    for k, v in (x.get("instruments") or {}).items():
-        e["marche"][k] = v
-    e["regime"] = {"reference": x.get("regime_reference"), "dernier": x.get("regime_dernier")}
-    e["expositions"] = x.get("expositions", {})
-    e["patrimoine"] = x.get("patrimoine", {})
-    e["regles"] = x.get("regles", {})
-    e["anomalies"] = [{"id": f"A-V2-{i+1:02d}", "code": "V2", "gravite": "MOYENNE", "texte": t,
-                       "ouverte_le": x.get("lu_le", "")[:10], "origine": "V2"}
-                      for i, t in enumerate(x.get("anomalies", []))]
-    for ev in x.get("evenements_envoyes", []):
-        ev = dict(ev, id=cle_evenement(ev["regle"], ev["type"], ev["seance"], ev.get("detail", "")))
-        ajouter_evenement(e, dict(ev, notifier=True, envoye=True))      # envoyé par la V2
-    e["journal_runs"].append({"run_id": "migration-v2", "instant": x.get("lu_le"), "mode": "MIGRATION"})
-    return sceller(e)
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -2270,7 +2206,6 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
         raise ValueError("run.rodage n'est plus pris en charge depuis rc8 : le retirer de la collecte")
     maintenant = lire_instant(run["maintenant"])
     etat0, origine = restaurer(copy.deepcopy(etat_prec) if etat_prec else None, sauvegardes or [])
-    etat0, etat_normalise = normaliser_etat(etat0)       # état antérieur à rc5 : mis au format, rescellé
     sans_etat = origine.startswith("état vide")
     mode = determiner_mode(maintenant, etat0.get("derniere_seance_officielle"))
     seance = mode["seance_cible"]
@@ -2443,7 +2378,7 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
             "seances_integrees": seances_integrees, "seance_non_traitee": seance_vide,
             "anomalies": anomalies, "verifications_requises": verifs, "diagnostic": diag, "fiscalite_annee": fiscalite,
             "evenements_crees": crees, "a_envoyer": a_envoyer,
-            "etat": etat if ecrire else etat0, "etat_modifie": ecrire or etat_normalise, "etat_normalise": etat_normalise,
+            "etat": etat if ecrire else etat0, "etat_modifie": ecrire,
             "sauvegardes": [etat0] if ecrire and not sans_etat else (sauvegardes or [])[:1]}
 
 
@@ -2680,9 +2615,6 @@ def main(argv=None):
     a.add_argument("--sortie", required=True)
     a = sp.add_parser("verifier-etat")
     a.add_argument("--etat", required=True)
-    a = sp.add_parser("migrer-v2")
-    a.add_argument("--extrait", required=True)
-    a.add_argument("--sortie", required=True)
     a = sp.add_parser("empreinte-params")
     a.add_argument("--params", required=True)
     a.add_argument("--attendue", required=True, help="empreinte recopiée de l'en-tête du prompt")
@@ -2755,11 +2687,6 @@ def main(argv=None):
         if x.liste and not isinstance(obj, list):
             obj = [obj]
         print(json.dumps("```json\n" + texte_journal(obj) + "\n```", ensure_ascii=True))
-        return 0
-    if x.cmd == "migrer-v2":
-        e = migrer_v2(_lire(x.extrait))
-        _ecrire_journal(x.sortie, e)
-        print(json.dumps({"empreinte": e["empreinte"]}))
         return 0
     return 1
 

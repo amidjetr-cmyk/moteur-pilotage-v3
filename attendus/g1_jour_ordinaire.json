@@ -10,7 +10,7 @@
    "seance_comptee": "2026-12-14"
   },
   "derniere_seance_officielle": "2026-12-14",
-  "empreinte": "9e996598167e8fc240cc6386a9a9b11965825ebecb537b4fa569747111ecea48",
+  "empreinte": "8727dc4c2f3ff5637cc8b83835f4621c74f7bb3b26416cb400ef8704ad76f9a7",
   "evenements": [
    {
     "cree_le": "2026-12-15T03:00:00+00:00",
@@ -32,7 +32,7 @@
     "mode": "OFFICIEL",
     "run_id": "test",
     "seance": "2026-12-14",
-    "version_moteur": "3.0.0-rc8"
+    "version_moteur": "3.0.0-rc9"
    }
   ],
   "marche": {
@@ -272,7 +272,6 @@
   },
   "diagnostic_complet": null,
   "etat_modifie": true,
-  "etat_normalise": false,
   "evenements_crees": [
    "E-c01eb7e9f2"
   ],
@@ -972,6 +971,6 @@
    }
   },
   "verifications_requises": [],
-  "version_moteur": "3.0.0-rc8"
+  "version_moteur": "3.0.0-rc9"
  }
 }
