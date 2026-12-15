@@ -10,7 +10,7 @@
    "seance_comptee": "2026-12-14"
   },
   "derniere_seance_officielle": "2026-12-14",
-  "empreinte": "da8ef1d95a05d9be18a15ea1ef777622d3a560c3fa369d3f8fae27f6af14c91a",
+  "empreinte": "9088e89e0142ff89bdeeb4a1758b763e4ce2bf32f9c1f1f186dd5b1f5333c2e0",
   "evenements": [
    {
     "cree_le": "2026-12-14T22:00:00+00:00",
@@ -65,7 +65,7 @@
     "mode": "OFFICIEL",
     "run_id": "test",
     "seance": "2026-12-14",
-    "version_moteur": "3.0.0-rc7"
+    "version_moteur": "3.0.0-rc8"
    }
   ],
   "marche": {
@@ -107,11 +107,18 @@
      },
      {
       "date": "2026-12-14",
+      "eur": 5600.0,
+      "fx": 1.1,
       "ok": true,
       "q": "VALIDE",
       "v": 6160.0
      }
     ],
+    "hwm_eur": {
+     "complet": false,
+     "date": "2026-10-01",
+     "valeur": 6363.636363636
+    },
     "hwm_usd": {
      "complet": true,
      "date": "2026-10-01",
@@ -233,7 +240,7 @@
   },
   {
    "id": "E-69bb6e6aaf",
-   "message": "**R2 · Renfort indice — ÉLIGIBLE** (séance du 14/12/2026, réf. E-69bb6e6aaf)\n\n**Verdict :** [[AGENT: une phrase, action conditionnelle, jamais un ordre]]\n\n**Raisonnement**\n- Mesure (formule V2) : −12,00 %\n- Contrôle de liquidité (information) : LIVRET 7 000 € → 6 000 € après cette tranche, soit 1 000 € par rapport au matelas cible de 5 000 €.\n- [[AGENT: cause, données et sources, niveau de confiance]]\n\n**Action conditionnelle :** [[AGENT: si … alors …, impact en € et en points, fiscalité]]\n\n*Aucun ordre n'a été passé. Analyse, pas conseil réglementé.*",
+   "message": "**R2 · Renfort indice — ÉLIGIBLE** (séance du 14/12/2026, réf. E-69bb6e6aaf)\n\n**Verdict :** [[AGENT: une phrase, action conditionnelle, jamais un ordre]]\n\n**Raisonnement**\n- Mesure (baisse exacte en EUR) : −12,00 %\n- Contrôle de liquidité (information) : LIVRET 7 000 € → 6 000 € après cette tranche, soit 1 000 € par rapport au matelas cible de 5 000 €.\n- [[AGENT: cause, données et sources, niveau de confiance]]\n\n**Action conditionnelle :** [[AGENT: si … alors …, impact en € et en points, fiscalité]]\n\n*Aucun ordre n'a été passé. Analyse, pas conseil réglementé.*",
    "push": "[E-69bb6e6aaf] R2 Renfort indice : ÉLIGIBLE (T1). Aucun ordre passé."
   },
   {
@@ -250,7 +257,7 @@
  "rapport": [
   "**Séance de référence : 14/12/2026** · mode OFFICIEL · patrimoine financier 50 000,00 € · [[AGENT: fraîcheur Finary par établissement]]",
   "",
-  "**Ligne du jour** — ACME 175,00 $ soit 159,09 € (EUR/USD BCE 1,1000) ; poids 31,25 % (Finary 30,00 %) ; distance à 30,0 % : −1,25 pt · S&P 500 : DD_EUR −12,00 % (formule V2) ; DD_USD −12,00 % · Prochain : 20/12 (rappel : Fiscalité)",
+  "**Ligne du jour** — ACME 175,00 $ soit 159,09 € (EUR/USD BCE 1,1000) ; poids 31,25 % (Finary 30,00 %) ; distance à 30,0 % : −1,25 pt · S&P 500 : DD_EUR −12,00 % (baisse exacte en EUR, majorant, plus haut EUR incomplet) ; DD_USD −12,00 % · Prochain : 20/12 (rappel : Fiscalité)",
   "",
   "**Régime** — 10 ans US 4,15 % (5 pb vs dernier état) · Brent 73,0 $ (1,4 % vs dernier état) · VIX 42,0 · EUR/USD BCE 1,1000 · Fed : [[AGENT: anticipation du prochain mouvement, source datée]] · **rupture : VIX franchit 40 (42,0)**",
   "",
@@ -323,18 +330,13 @@
   "",
   "Liquidités disponibles : 7 000 € ; matelas cible 5 000 € ; réserve fiscale 1 000 € ; **mobilisable : 1 000 €**.",
   "",
-  "| Simulation de décision | Montant | Δ part actions | Δ perte S3 | Écart au matelas après | Émetteur consolidé après |",
-  "| --- | --- | --- | --- | --- | --- |",
-  "| Renfort fonds | 1 000 € | 1,96 pt | −300 € | 1 000 € | — |",
-  "| Renfort Acme | 500 € | 0,98 pt | −150 € | 1 500 € | Acme 33,33 % (avant 32,35 %) |",
-  "",
   "Fiscalité de l'année (R12) : plus-values nettes 1 200 €, base imposable 900 €, impôt PFU ≈ 283 € (export des cessions fourni par l'utilisateur ; comptes-titres suivis seulement).",
   "",
   "## E. Recommandations",
   "",
   "[[AGENT: actions prioritaires conditionnelles (si X alors A), arbitrages, justification, impact en € et en points, fiscalité, niveau de confiance ; aucune recommandation sur une donnée NON ÉVALUÉE]]",
   "",
-  "*Simulations et scénarios : ce ne sont pas des prévisions. Analyse, pas conseil réglementé.*"
+  "*Scénarios : ce ne sont pas des prévisions. Analyse, pas conseil réglementé.*"
  ],
  "resultat": {
   "a_envoyer": [
@@ -717,62 +719,6 @@
      "scenario": "S6"
     }
    ],
-   "simulations": [
-    {
-     "apres": {
-      "hhi_actions_directes": 1.0,
-      "liquidites_disponibles": 6000.0,
-      "part_actions": 0.882142857,
-      "perte_scenario_ref": -13472.727272727
-     },
-     "avant": {
-      "hhi_actions_directes": 1.0,
-      "liquidites_disponibles": 7000.0,
-      "part_actions": 0.8625,
-      "perte_scenario_ref": -13172.727272727
-     },
-     "delta": {
-      "hhi_actions_directes": 0.0,
-      "liquidites_disponibles": -1000.0,
-      "part_actions": 0.019642857,
-      "perte_scenario_ref": -300.0
-     },
-     "ecart_matelas_apres": 1000.0,
-     "ldds_apres": 6000.0,
-     "montant": 1000.0,
-     "operation": "Renfort fonds"
-    },
-    {
-     "apres": {
-      "hhi_actions_directes": 1.0,
-      "liquidites_disponibles": 6500.0,
-      "part_actions": 0.872321429,
-      "perte_scenario_ref": -13322.727272727
-     },
-     "avant": {
-      "hhi_actions_directes": 1.0,
-      "liquidites_disponibles": 7000.0,
-      "part_actions": 0.8625,
-      "perte_scenario_ref": -13172.727272727
-     },
-     "delta": {
-      "hhi_actions_directes": 0.0,
-      "liquidites_disponibles": -500.0,
-      "part_actions": 0.009821429,
-      "perte_scenario_ref": -150.0
-     },
-     "ecart_matelas_apres": 1500.0,
-     "emetteur": {
-      "minimum": false,
-      "nom": "Acme",
-      "poids_consolide_min_apres": 0.333321429,
-      "poids_consolide_min_avant": 0.3235
-     },
-     "ldds_apres": 6500.0,
-     "montant": 500.0,
-     "operation": "Renfort Acme"
-    }
-   ],
    "themes": {
     "Tech": {
      "definition": "fictif",
@@ -830,7 +776,8 @@
      }
     }
    },
-   "dd_eur_spx_formule_v2": {
+   "dd_eur_spx": {
+    "borne": "majorant, plus haut EUR incomplet",
     "cles_source": [
      "SPX",
      "EURUSD"
@@ -898,9 +845,12 @@
       ]
      }
     ],
-    "date_fx_plus_haut": "2026-10-01",
-    "fx_plus_haut": 1.1,
-    "mesure": "formule V2",
+    "mesure": "baisse exacte en EUR",
+    "plus_haut_eur": {
+     "complet": false,
+     "date": "2026-10-01",
+     "valeur": 6363.636363636
+    },
     "plus_haut_usd": {
      "complet": true,
      "date": "2026-10-01",
@@ -934,7 +884,8 @@
       "valeur": 1.1
      }
     ],
-    "valeur": -0.12
+    "valeur": -0.12,
+    "valeur_eur": 5600.0
    },
    "dd_usd_spx": {
     "qualite": "PROBABLE",
@@ -1522,6 +1473,6 @@
    }
   },
   "verifications_requises": [],
-  "version_moteur": "3.0.0-rc7"
+  "version_moteur": "3.0.0-rc8"
  }
 }

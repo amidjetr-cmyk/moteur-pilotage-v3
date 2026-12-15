@@ -38,7 +38,7 @@ import statistics
 import sys
 from zoneinfo import ZoneInfo
 
-VERSION = "3.0.0-rc7"
+VERSION = "3.0.0-rc8"
 SCHEMA_ETAT = "etat-pilotage-v3"
 VERSION_SCHEMA_ETAT = "3.1.0"      # 3.1 : booléen envoye, plus d'archives ni de performance (3.0 lu et converti)
 SCHEMA_PARAMS = "params-pilotage-v3"
@@ -546,13 +546,6 @@ def drawdown(valeur: float, hwm: float) -> float:
     return valeur / hwm - 1.0
 
 
-def drawdown_eur_formule_v2(cloture_usd, hwm_usd, fx_au_plus_haut, fx_jour) -> float:
-    """Formule V2 : (1 + DD_USD) × (FX au plus haut USD ÷ FX du jour) − 1.
-    Elle mesure l'écart à la valeur en EUR du jour du plus haut en USD, pas au
-    vrai plus haut en EUR : elle ne peut que sous-estimer la baisse."""
-    return (cloture_usd / hwm_usd) * (fx_au_plus_haut / fx_jour) - 1.0
-
-
 def maj_plus_haut(hwm: dict | None, date_obs, valeur: float) -> dict:
     """Mise à jour incrémentale d'un plus haut de clôture."""
     d = lire_date(date_obs).isoformat()
@@ -737,7 +730,7 @@ def liquidites_mobilisables(ldds, compte_courant, matelas_cible, reserve_fiscale
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 8. Scénarios de stress et simulations
+# 8. Scénarios de stress
 # ════════════════════════════════════════════════════════════════════════════
 
 def _bornes(x, defaut=0.0):
@@ -811,45 +804,6 @@ def stress(lignes: list, scenario: dict, hyp: dict, denominateur: float) -> dict
             "par_enveloppe": {k: {"min": v[0], "max": v[1]} for k, v in par_env.items()},
             "par_ligne": par_ligne, "principaux_contributeurs": [c["id"] for c in contrib],
             "fourchette": abs(tot_hi - tot_lo) > 0.005}
-
-
-def appliquer_operation(lignes: list, operation: dict) -> list:
-    """Simule un arbitrage : retire `montant` de la ligne source, l'ajoute à la cible
-    (créée si besoin, avec les caractéristiques fournies)."""
-    out = copy.deepcopy(lignes)
-    m = float(operation["montant"])
-    src = next((l for l in out if l["id"] == operation["de"]), None) if operation.get("de") else None
-    if src is not None:
-        if src["valeur_eur"] + 1e-9 < m:
-            raise ValueError(f"solde insuffisant sur {src['id']}")
-        src["valeur_eur"] -= m
-    dst = next((l for l in out if l["id"] == operation["vers"]), None)
-    if dst is None:
-        dst = dict(operation.get("nouvelle_ligne", {}), id=operation["vers"], valeur_eur=0.0)
-        out.append(dst)
-    dst["valeur_eur"] += m
-    return out
-
-
-def indicateurs_risque(lignes: list, hyp: dict, scenario_ref: dict, denominateur_hors_flux: float) -> dict:
-    """Indicateurs comparables avant/après une opération."""
-    actions = sum(float(l["valeur_eur"]) * _bornes(l.get("part_actions", 1.0), 1.0)[0]
-                  for l in lignes if l.get("type") not in ("livret", "liquidite", "monetaire", "formule", "crypto"))
-    st = stress(lignes, scenario_ref, hyp, denominateur_hors_flux)
-    liq = sum(float(l["valeur_eur"]) for l in lignes if l.get("type") in ("livret", "liquidite") and l.get("disponible", True))
-    vals = [float(l["valeur_eur"]) for l in lignes if l.get("type") == "action"]
-    return {"part_actions": actions / denominateur_hors_flux, "perte_scenario_ref": st["impact_min"],
-            "liquidites_disponibles": liq, "hhi_actions_directes": hhi(vals)["hhi"] if vals else None}
-
-
-def simuler_decision(lignes, operation, hyp, scenario_ref, denominateur) -> dict:
-    avant = indicateurs_risque(lignes, hyp, scenario_ref, denominateur)
-    apres_l = appliquer_operation(lignes, operation)
-    d2 = denominateur + (operation["montant"] if operation.get("financement_externe") else 0.0)
-    apres = indicateurs_risque(apres_l, hyp, scenario_ref, d2)
-    return {"operation": operation.get("libelle", operation["vers"]), "avant": avant, "apres": apres,
-            "delta": {k: (apres[k] - avant[k]) if (apres[k] is not None and avant[k] is not None) else None
-                      for k in avant}}
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1825,38 +1779,46 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
         nouvelles[cle] = ajout
     mes["_seances_integrees"] = integrees
     fx = valid.get("EURUSD", {})
-    # S&P 500 : plus haut USD (incrémental) et baisse en EUR selon la formule V2, qui fait foi pour R2
+    # S&P 500 : plus hauts USD et EUR (incrémentaux) et baisse exacte en EUR, qui fait foi pour R2 (D8)
     spx = valid.get("SPX", {})
     m = nouveaux_marche.setdefault("SPX", {})
-    m.pop("hwm_eur", None)              # plus haut EUR : retiré en rc7 (une seule mesure de baisse en EUR)
     ph = m.get("plus_haut_verifie")
     if ph and ph.get("init_verifie") and ph.get("valeur"):
         hu = m.get("hwm_usd") or {}
         if not hu.get("valeur") or ph["valeur"] > hu["valeur"] + 1e-9 or not hu.get("init_verifie"):
             m["hwm_usd"] = {"valeur": ph["valeur"], "date": ph["date"], "complet": True, "init_verifie": True}
+            fxp, _ = fixing_a_date(fixings, lire_date(ph["date"]))
+            he = m.get("hwm_eur") or {}
+            if fxp and (not he.get("valeur") or ph["valeur"] / fxp > he["valeur"]):
+                m["hwm_eur"] = {"valeur": ph["valeur"] / fxp, "date": ph["date"], "complet": False,
+                                "note": "plus haut EUR ≥ valeur EUR du plus haut USD"}
     for x, vx, qx in nouvelles.get("SPX", []):
-        if qualite_suffit_pour_transition(qx):
-            m["hwm_usd"] = maj_plus_haut(m.get("hwm_usd"), x, vx)
+        fx_x, _ = fixing_a_date(fixings, lire_date(x))
+        if fx_x:
+            for c in m.get("clotures", []):
+                if c["date"] == x:
+                    c.update({"fx": fx_x, "eur": vx / fx_x})
+        if not qualite_suffit_pour_transition(qx):
+            continue
+        m["hwm_usd"] = maj_plus_haut(m.get("hwm_usd"), x, vx)
+        if fx_x:
+            m["hwm_eur"] = maj_plus_haut(m.get("hwm_eur"), x, vx / fx_x)
     if spx.get("valeur") is not None and fx.get("valeur") is not None and m.get("hwm_usd"):
-        hwm_usd = m["hwm_usd"]
-        q = qualite_combinee(spx, fx)
+        hwm_usd, hwm_eur = m["hwm_usd"], m.get("hwm_eur") or {}
+        eurv = spx["valeur"] / fx["valeur"]
         src = spx.get("sources", []) + fx.get("sources", [])
         mes["dd_usd_spx"] = {"valeur": drawdown(spx["valeur"], max(hwm_usd["valeur"], spx["valeur"])),
-                             "qualite": q, "sources": src}
-        fx_hwm, d_fx_hwm = fixing_a_date(fixings, lire_date(hwm_usd["date"]))
+                             "qualite": qualite_combinee(spx, fx), "sources": src}
         comp_ph = {"cle": "SPX_PLUS_HAUT", "qualite": "VALIDE" if hwm_usd.get("init_verifie") else (hwm_usd.get("qualite") or "DOUTEUSE"),
                    "sources": [{"type": "primaire", "extraction": "extrait_textuel"}] if hwm_usd.get("init_verifie") else []}
-        if fx_hwm:
-            mes["dd_eur_spx_formule_v2"] = {
-                "valeur": drawdown_eur_formule_v2(spx["valeur"], max(hwm_usd["valeur"], spx["valeur"]), fx_hwm, fx["valeur"]),
-                "qualite": qualite_combinee(spx, fx, comp_ph), "sources": src,
-                "cles_source": ["SPX", "EURUSD"] + ([] if hwm_usd.get("init_verifie") else ["SPX_PLUS_HAUT"]),
-                "composantes": [spx, fx, comp_ph],
-                "plus_haut_usd": hwm_usd, "fx_plus_haut": fx_hwm, "date_fx_plus_haut": d_fx_hwm.isoformat(),
-                "mesure": "formule V2"}
-        else:
-            mes["dd_eur_spx_formule_v2"] = {"valeur": None, "qualite": "MANQUANTE",
-                                            "note": f"fixing BCE du {hwm_usd['date']} (date du plus haut) inconnu"}
+        if hwm_eur.get("valeur"):
+            mes["dd_eur_spx"] = {"valeur": drawdown(eurv, max(hwm_eur["valeur"], eurv)), "qualite": qualite_combinee(spx, fx, comp_ph),
+                                 "sources": src,
+                                 "borne": "majorant, plus haut EUR incomplet" if not hwm_eur.get("complet") else "exact",
+                                 "cles_source": ["SPX", "EURUSD"] + ([] if hwm_usd.get("init_verifie") else ["SPX_PLUS_HAUT"]),
+                                 "composantes": [spx, fx, comp_ph],
+                                 "plus_haut_eur": hwm_eur, "plus_haut_usd": hwm_usd, "valeur_eur": eurv,
+                                 "mesure": "baisse exacte en EUR"}
     # Drawdown des instruments suivis en plus haut historique (paramètre suivi_plus_haut) : mesure dd_<clé>
     for cle, d in instr.items():
         if not d.get("suivi_plus_haut"):
@@ -1944,23 +1906,6 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
     return mes, nouveaux_marche, valid
 
 
-def _montant_operation(op, lignes_par_id, fa):
-    m = op["montant"]
-    if isinstance(m, (int, float)):
-        return float(m)
-    lid, cible = op.get("ligne_poids"), op.get("poids_cible")
-    v = float(lignes_par_id[lid]["valeur_eur"]) if lid in lignes_par_id else 0.0
-    if m == "vers_poids_cible":
-        if op.get("financement_externe"):
-            return max(0.0, (cible * fa - v) / (1 - cible))
-        return max(0.0, cible * fa - v)
-    if m == "allegement_poids_cible":
-        return max(0.0, v - cible * fa)
-    if m == "reste" and lid in lignes_par_id:
-        return v
-    raise ValueError(f"montant inconnu : {m}")
-
-
 def poids_consolides(fin: dict, expos: dict) -> dict | None:
     """Poids minimal consolidé de chaque émetteur (direct + fonds), sur le dénominateur Finary.
     Date de référence : la plus ancienne des fiches de fonds qui détaillent des émetteurs."""
@@ -1982,7 +1927,7 @@ def _date_iso(x) -> bool:
 
 def diagnostic_complet(fin: dict, params: dict, expos: dict) -> dict:
     """Moteurs B, C, D (hebdomadaire) : allocation, transparence, concentration,
-    liquidité, scénarios, simulations de décisions, plafonds et alertes de concentration.
+    liquidité, scénarios, plafonds et alertes de concentration.
     `expos` : expositions des fonds (état, collecte et paramètres fusionnés par executer)."""
     fa = fin["fa_total"]
     lignes = [l for l in fin["lignes"] if l.get("dans_fa", True)]
@@ -2046,41 +1991,6 @@ def diagnostic_complet(fin: dict, params: dict, expos: dict) -> dict:
         k = l.get("disponibilite", "inconnue")
         echelle[k] = echelle.get(k, 0.0) + float(l["valeur_eur"])
     out["echelle_liquidite"] = echelle
-    ref = next((s for s in params.get("scenarios", []) if s["id"] == hyp.get("scenario_reference", "S3")), None)
-    sims = []
-    if ref:
-        cumul = lignes
-        for op in params.get("simulations_decisions", []):
-            op2 = dict(op)
-            op2["montant"] = _montant_operation(op, {l["id"]: l for l in cumul if True}, fa)
-            if op2["montant"] <= 0:
-                sims.append({"operation": op["libelle"], "sans_objet": True})
-                continue
-            base = cumul if op.get("cumulatif") else lignes
-            try:
-                r = simuler_decision(base, op2, hyp, ref, fa)
-            except ValueError as e:
-                sims.append({"operation": op["libelle"], "erreur": str(e)})
-                continue
-            r["montant"] = op2["montant"]
-            cible = next((l for l in base if l["id"] == op.get("vers")), None)
-            em = (cible or {}).get("emetteur")
-            if em:
-                d2 = fa + (op2["montant"] if op.get("financement_externe") else 0.0)
-                ex2 = expositions_emetteurs(appliquer_operation(base, op2), expos)["emetteurs"].get(em)
-                if ex2:
-                    r["emetteur"] = {"nom": em, "poids_consolide_min_apres": ex2["total_min"] / d2,
-                                     "poids_consolide_min_avant": (out["emetteurs"].get(em) or {}).get("poids_min"),
-                                     "minimum": ex2.get("minimum", False)}
-            if liq.get("compte_matelas") and op.get("de") == liq["compte_matelas"]:
-                ld = next((float(l["valeur_eur"]) for l in base if l["id"] == liq["compte_matelas"]), None)
-                if ld is not None:
-                    r["ldds_apres"] = ld - op2["montant"]
-                    r["ecart_matelas_apres"] = ld - op2["montant"] - liq.get("matelas_cible", 0.0)
-            sims.append(r)
-            if op.get("cumulatif"):
-                cumul = appliquer_operation(cumul, op2)
-    out["simulations"] = sims
     alertes = []
     for lid, pl in (params.get("plafonds_passifs") or {}).items():
         if lid in par_id:
@@ -2128,26 +2038,14 @@ def rapport_hebdomadaire(params: dict, res: dict) -> str:
     q = d["liquidite"]
     L += ["", f"Liquidités disponibles : {fmt_eur(q['disponible'], 0)} ; matelas cible {fmt_eur(q['matelas'], 0)} ; "
           f"réserve fiscale {fmt_eur(q['reserve_fiscale'], 0)} ; **mobilisable : {fmt_eur(q['mobilisable'], 0)}**"
-          + (f" (manque {fmt_eur(-q['manque'], 0)})" if q['manque'] < 0 else "") + ".", "",
-          "| Simulation de décision | Montant | Δ part actions | Δ perte S3 | Écart au matelas après | Émetteur consolidé après |",
-          "| --- | --- | --- | --- | --- | --- |"]
-    for s in d["simulations"]:
-        if s.get("sans_objet") or s.get("erreur"):
-            L.append(f"| {s['operation']} | — | {s.get('erreur', 'sans objet')} | | | |")
-            continue
-        dl = s["delta"]
-        em = fmt_eur(s["ecart_matelas_apres"], 0) if s.get("ecart_matelas_apres") is not None else "inchangé"
-        e2 = s.get("emetteur")
-        e2t = (f"{e2['nom']} {'≥ ' if e2.get('minimum') else ''}{fmt_pct(e2['poids_consolide_min_apres'])}"
-               + (f" (avant {fmt_pct(e2['poids_consolide_min_avant'])})" if e2.get("poids_consolide_min_avant") else "")) if e2 else "—"
-        L.append(f"| {s['operation']} | {fmt_eur(s['montant'], 0)} | {fmt_pt(dl['part_actions'], 2)} | {fmt_eur(dl['perte_scenario_ref'], 0)} | {em} | {e2t} |")
+          + (f" (manque {fmt_eur(-q['manque'], 0)})" if q['manque'] < 0 else "") + "."]
     fi = res.get("fiscalite_annee")
     if fi:
         L += ["", f"Fiscalité de l'année (R12) : plus-values nettes {fmt_eur(fi['net_annee'], 0)}, base imposable "
               f"{fmt_eur(fi['base_imposable'], 0)}, impôt PFU ≈ {fmt_eur(fi['impot_pfu']['total'], 0)} ({fi['source']} ; {fi['perimetre']})."]
     L += ["", "## E. Recommandations", "",
           "[[AGENT: actions prioritaires conditionnelles (si X alors A), arbitrages, justification, impact en € et en points, fiscalité, niveau de confiance ; aucune recommandation sur une donnée NON ÉVALUÉE]]",
-          "", "*Simulations et scénarios : ce ne sont pas des prévisions. Analyse, pas conseil réglementé.*"]
+          "", "*Scénarios : ce ne sont pas des prévisions. Analyse, pas conseil réglementé.*"]
     return "\n".join(L)
 
 
@@ -2369,7 +2267,7 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
     params = charger_params(params)
     run = collecte["run"]
     if run.get("rodage"):     # le rodage n'existe plus : refuser plutôt que se mettre à envoyer sans le dire
-        raise ValueError("run.rodage n'est plus pris en charge depuis rc7 : le retirer de la collecte")
+        raise ValueError("run.rodage n'est plus pris en charge depuis rc8 : le retirer de la collecte")
     maintenant = lire_instant(run["maintenant"])
     etat0, origine = restaurer(copy.deepcopy(etat_prec) if etat_prec else None, sauvegardes or [])
     etat0, etat_normalise = normaliser_etat(etat0)       # état antérieur à rc5 : mis au format, rescellé
@@ -2624,9 +2522,9 @@ def rapport_quotidien(params: dict, res: dict) -> str:
         jour.append(f"{r1['instrument']} {fmt_nombre(cours.get('valeur'))} $ soit {fmt_nombre(d['cours_eur'])} € (EUR/USD BCE "
                     f"{fmt_nombre(fxv.get('valeur'), 4)}) ; poids {fmt_pct(mm['valeur'])} (Finary {fmt_pct(d['poids_finary'])}) ; "
                     f"distance à {fmt_pct(r1['seuil'], 1)} : {fmt_pt(r1['seuil'] - mm['valeur'])}")
-    dd = mes.get("dd_eur_spx_formule_v2") or {}
+    dd = mes.get("dd_eur_spx") or {}
     if dd.get("valeur") is not None:
-        jour.append(f"S&P 500 : DD_EUR {fmt_pct(dd['valeur'])} (formule V2) ; "
+        jour.append(f"S&P 500 : DD_EUR {fmt_pct(dd['valeur'])} (baisse exacte en EUR, {dd.get('borne', '')}) ; "
                     f"DD_USD {fmt_pct(mes.get('dd_usd_spx', {}).get('valeur'))}")
     prochains = [rr["prochain"] for rr in res["regles"].values() if rr.get("prochain")]
     if prochains:
@@ -2709,8 +2607,7 @@ def selftest() -> dict:
     ok.append(("27/11/2026 écourtée", dt.date(2026, 11, 27) in fermetures_anticipees_nyse(2026)))
     ok.append(("clôture US 27/10/2026 = 21h Paris",
                heure_cloture(dt.date(2026, 10, 27)).astimezone(PARIS).hour == 21))
-    ok.append(("DD EUR formule V2 (données publiques)",
-               abs(drawdown_eur_formule_v2(6910.39, 7818.93, 1.1269, 1.0990) - (-0.09376)) < 5e-5))
+    ok.append(("drawdown", abs(drawdown(6910.39, 7818.93) - (-0.116195)) < 5e-6))
     ok.append(("prix seuil", abs(prix_seuil(100, 0.04, 240000) - 100.0) < 1e-9))
     ok.append(("titres à vendre", titres_a_vendre(4400, 100, 0.04, 100000) == 4))
     ok.append(("file max glissante", maj_fenetre_max([{"date": "2026-01-02", "v": 5}], "2026-01-03", 7)[0]["v"] == 7))

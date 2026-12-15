@@ -7,8 +7,8 @@ Aucune donnée personnelle : les éléments propres au portefeuille restent dans
 
 | # | Question | Décision | Conséquence |
 |---|---|---|---|
-| D1a | Mesure de drawdown EUR du S&P 500 qui fait foi pour R2 | **À RECONFIRMER** (réponse initiale : formule V2, sur une question mal posée ; la production utilise la baisse exacte, D8) | R2 ne change pas de comportement. Au lot 5, la baisse exacte en EUR (`dd_eur_spx`, `hwm_eur`, champ `eur` des clôtures) est supprimée. |
-| D1b | État du rodage V2/V3 | **À RECONFIRMER** (réponse : terminé ; le prompt de production est encore en rodage) | Le lot 5 passe avant le découpage (lot 3). Le rodage est supprimé. |
+| D1a | Mesure de drawdown EUR du S&P 500 qui fait foi pour R2 | **Baisse exacte en EUR, `dd_eur_spx`** (D8, reconfirmé le 15/12) | R2 ne change pas de comportement. Au lot 5, la formule V2 (`dd_eur_spx_formule_v2`, `drawdown_eur_formule_v2`) est supprimée. |
+| D1b | État du rodage V2/V3 | **Terminé** (reconfirmé le 15/12) : le prompt doit sortir du mode rodage au déploiement | Le lot 5 passe avant le découpage (lot 3). Le rodage est supprimé. |
 | D2 | État de production au format 3.1 | **À vérifier par l'utilisateur** (étape 2.0) | Lot 2 bloqué jusqu'au résultat de la vérification. |
 | D3 | Rapport hebdomadaire : éléments à supprimer | **Simulations de décisions** (recommandé) | Fourchettes de stress, thèmes CTO et échelle de liquidité conservés. |
 | D4 | Comparaison du régime à l'état de référence (« dérive V3 ») | **Supprimer** (recommandé) | `rupture_v2` / `motifs_v2` deviennent `rupture` / `motifs` : prompt à ajuster. |
@@ -24,9 +24,9 @@ Aucune donnée personnelle : les éléments propres au portefeuille restent dans
 |---|---|---|---|---|
 | 0 | — | Tests synthétiques (`test_synthetique.py`) et golden master (`attendus/`) | — | non |
 | 1 | rc6 | Corrections B1 (périmètre CTO), B2 (revalorisation multiple), B3 (expositions), B5 (double revalorisation), B4 (éléments personnels) | lot 0 | non, sauf `fiscalite.comptes_titres_ordinaires` s'il manque |
-| 2 | rc8 | Suppression de la compatibilité rc4, de `migrer_v2`, cosmétique | D2 vérifié | non |
-| 5 | rc7 | Fin de la V2 et du rodage : `dd_eur_spx` (D1a), dérive de référence (D4), champs V2 de la dérive de poids, rodage | lot 1 (fait avant le lot 2, en attente de D2) | non (voir journal) |
-| 6 | rc9 | Suppression des simulations de décisions (D3) | lot 5 | oui (`simulations_decisions`) |
+| 2 | rc9 | Suppression de la compatibilité rc4, de `migrer_v2`, cosmétique | D2 vérifié | non |
+| 5 | rc8 | Fin de la V2 et du rodage : formule V2 (D1a), dérive de référence (D4), champs V2 de la dérive de poids, rodage | lot 1 (fait avant le lot 2, en attente de D2) | non (voir journal) |
+| 6 | rc8 | Suppression des simulations de décisions (D3) | lot 5 | non (`simulations_decisions` ignoré ; retrait optionnel) |
 | 3 | rc10 | Découpage de `calculer_mesures`, `executer`, lisibilité d'`eval_tranches` (golden master identique) | lot 6 | non |
 | 4 | rc11 | `resultats_vente` → `sortie` (avec `verrouiller_eligible`), helper de publication, état synthétique des tranches, seuils de régime et compte courant en paramètres | lot 3, bloc R6 de `params.json` | oui |
 
@@ -63,3 +63,7 @@ Les trois listes doivent être vides.
   - **R2 utilise très probablement `dd_eur_spx` (baisse exacte, décision D8)**, pas la formule V2 : la question D1a reposait sur un commentaire du code devenu faux. Le lot 5 tel quel rendrait R2 non évaluée en permanence, et priverait le module d'observation de `hwm_eur` et des clôtures en EUR ;
   - **le prompt est toujours en rodage** (V2 officielle, `run.rodage: true`, critère de bascule en cours) : rc7 refuserait l'exécution.
   - **Lot 5 bloqué, à ne pas déployer** : D1a et D1b à reconfirmer.
+- 15/12/2026 : D1a et D1b reconfirmés (baisse exacte en EUR ; rodage terminé). **rc7 (`2ee8aa2`) retiré : ne jamais le déployer.**
+- 15/12/2026 : lot 5 corrigé et lot 6 → **rc8** — formule V2 retirée (fonction, mesure, vecteur d'autotest remplacé par un vecteur de drawdown), baisse exacte en EUR et plus haut EUR conservés ; simulations de décisions retirées (`appliquer_operation`, `indicateurs_risque`, `simuler_decision`, `_montant_operation`, tableau hebdomadaire). Par rapport à rc6 : règles, événements, état de marché et baisse exacte identiques ; 49 tests et 30 tests du module d'observation passent.
+  - Prompt, au déploiement de rc8 : sortir du mode rodage (retirer la section « Mode rodage », `rodage: true` et l'interdiction de notifier ; V3 officielle) ; lire `regime.rupture`/`regime.motifs` ; §7.2 D sans « simulations de décisions » ; épingler le nouveau commit et sa SHA-256.
+  - `params.json` : aucune modification obligatoire ; `simulations_decisions` et `mesure_observation` deviennent inutiles (leur retrait change l'empreinte des paramètres).

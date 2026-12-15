@@ -66,7 +66,7 @@ PARAMS = {
         "R1": {"type": "seuil_poids", "libelle": "Acme", "ligne": "ACME", "instrument": "ACME",
                "mesure": "poids_r1", "seuil": 0.30, "rearmement": 0.28, "aggravation": 0.01,
                "cible_allegement": 0.25, "statut_validation": "VALIDE"},
-        "R2": {"type": "tranches_drawdown", "libelle": "Renfort indice", "mesure": "dd_eur_spx_formule_v2",
+        "R2": {"type": "tranches_drawdown", "libelle": "Renfort indice", "mesure": "dd_eur_spx",
                "compte_source": "LIVRET", "garde_date": "2026-01-01",
                "tranches": [{"id": "T1", "seuil": -0.10, "montant": 1000.0},
                             {"id": "T2", "seuil": -0.20, "montant": 1000.0}],
@@ -76,10 +76,6 @@ PARAMS = {
         "R14": {"type": "plafond_consolide", "libelle": "Émetteur", "seuil": 0.30, "rearmement": 0.28,
                 "statut_validation": "VALIDE"},
     },
-    "simulations_decisions": [
-        {"libelle": "Renfort fonds", "de": "LIVRET", "vers": "FONDS", "montant": 1000.0},
-        {"libelle": "Renfort Acme", "de": "LIVRET", "vers": "ACME", "montant": 500.0},
-    ],
 }
 
 

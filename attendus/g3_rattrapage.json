@@ -10,7 +10,7 @@
    "seance_comptee": "2026-12-14"
   },
   "derniere_seance_officielle": "2026-12-14",
-  "empreinte": "dfb63752c5b7f6429cb833b5462a0feb28984c5adbb7a8056b21de1d2ba9dd70",
+  "empreinte": "42de843881262b8c587aca934c5c8589632e58e12e66f57d002cd96607587fa1",
   "evenements": [
    {
     "cree_le": "2026-12-15T03:00:00+00:00",
@@ -32,7 +32,7 @@
     "mode": "RATTRAPAGE",
     "run_id": "test",
     "seance": "2026-12-14",
-    "version_moteur": "3.0.0-rc7"
+    "version_moteur": "3.0.0-rc8"
    }
   ],
   "marche": {
@@ -76,23 +76,34 @@
      },
      {
       "date": "2026-12-10",
+      "eur": 6311.926605505,
+      "fx": 1.09,
       "ok": true,
       "q": "VALIDE",
       "v": 6880.0
      },
      {
       "date": "2026-12-11",
+      "eur": 6255.707762557,
+      "fx": 1.095,
       "ok": true,
       "q": "VALIDE",
       "v": 6850.0
      },
      {
       "date": "2026-12-14",
+      "eur": 6045.454545455,
+      "fx": 1.1,
       "ok": true,
       "q": "VALIDE",
       "v": 6650.0
      }
     ],
+    "hwm_eur": {
+     "complet": false,
+     "date": "2026-10-01",
+     "valeur": 6363.636363636
+    },
     "hwm_usd": {
      "complet": true,
      "date": "2026-10-01",
@@ -214,7 +225,7 @@
  "rapport": [
   "**Séance de référence : 14/12/2026** · mode RATTRAPAGE · patrimoine financier 50 000,00 € · [[AGENT: fraîcheur Finary par établissement]]",
   "",
-  "**Ligne du jour** — ACME 160,00 $ soit 145,45 € (EUR/USD BCE 1,1000) ; poids 29,36 % (Finary 30,00 %) ; distance à 30,0 % : 0,64 pt · S&P 500 : DD_EUR −5,00 % (formule V2) ; DD_USD −5,00 % · Prochain : 20/12 (rappel : Fiscalité)",
+  "**Ligne du jour** — ACME 160,00 $ soit 145,45 € (EUR/USD BCE 1,1000) ; poids 29,36 % (Finary 30,00 %) ; distance à 30,0 % : 0,64 pt · S&P 500 : DD_EUR −5,00 % (baisse exacte en EUR, majorant, plus haut EUR incomplet) ; DD_USD −5,00 % · Prochain : 20/12 (rappel : Fiscalité)",
   "",
   "**Rattrapage** — clôtures intégrées : 10/12 (SPX) ; 11/12 (SPX). Règles évaluées sur la séance cible seulement (aucun relevé Finary daté des séances manquées).",
   "",
@@ -304,7 +315,8 @@
      }
     }
    },
-   "dd_eur_spx_formule_v2": {
+   "dd_eur_spx": {
+    "borne": "majorant, plus haut EUR incomplet",
     "cles_source": [
      "SPX",
      "EURUSD"
@@ -386,9 +398,12 @@
       ]
      }
     ],
-    "date_fx_plus_haut": "2026-10-01",
-    "fx_plus_haut": 1.1,
-    "mesure": "formule V2",
+    "mesure": "baisse exacte en EUR",
+    "plus_haut_eur": {
+     "complet": false,
+     "date": "2026-10-01",
+     "valeur": 6363.636363636
+    },
     "plus_haut_usd": {
      "complet": true,
      "date": "2026-10-01",
@@ -430,7 +445,8 @@
       "valeur": 1.095
      }
     ],
-    "valeur": -0.05
+    "valeur": -0.05,
+    "valeur_eur": 6045.454545455
    },
    "dd_usd_spx": {
     "qualite": "PROBABLE",
@@ -1003,6 +1019,6 @@
    }
   },
   "verifications_requises": [],
-  "version_moteur": "3.0.0-rc7"
+  "version_moteur": "3.0.0-rc8"
  }
 }
