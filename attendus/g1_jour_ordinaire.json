@@ -1,0 +1,1097 @@
+{
+ "etat": {
+  "anomalies": [],
+  "compteurs": {
+   "manquant": {
+    "EURUSD": 0,
+    "FINARY": 0,
+    "SPX": 0
+   },
+   "seance_comptee": "2026-12-14"
+  },
+  "derniere_seance_officielle": "2026-12-14",
+  "empreinte": "b27068152ab2aa9275fa6aa1afd0dc88662c012aa7bfee0348ae9b420f0d9e78",
+  "evenements": [
+   {
+    "cree_le": "2026-12-15T03:00:00+00:00",
+    "detail": "Acme ≥ 31,12 %",
+    "envoye": true,
+    "id": "E-c01eb7e9f2",
+    "notifier": true,
+    "regle": "R14",
+    "seance": "2026-12-14",
+    "type": "DECLENCHEE"
+   }
+  ],
+  "journal_runs": [
+   {
+    "evenements_crees": [
+     "E-c01eb7e9f2"
+    ],
+    "instant": "2026-12-15T03:00:00+00:00",
+    "mode": "OFFICIEL",
+    "run_id": "test",
+    "seance": "2026-12-14",
+    "version_moteur": "3.0.0-rc5"
+   }
+  ],
+  "marche": {
+   "ACME": {
+    "clotures": [
+     {
+      "date": "2026-12-11",
+      "v": 158.0
+     },
+     {
+      "date": "2026-12-14",
+      "ok": true,
+      "q": "VALIDE",
+      "v": 160.0
+     }
+    ]
+   },
+   "BRENT": {
+    "clotures": [
+     {
+      "date": "2026-12-14",
+      "ok": true,
+      "q": "VALIDE",
+      "v": 73.0
+     }
+    ]
+   },
+   "EURUSD": {
+    "fixings": {
+     "2026-10-01": 1.1,
+     "2026-12-14": 1.1
+    }
+   },
+   "SPX": {
+    "clotures": [
+     {
+      "date": "2026-12-11",
+      "v": 6900.0
+     },
+     {
+      "date": "2026-12-14",
+      "eur": 6045.454545455,
+      "fx": 1.1,
+      "ok": true,
+      "q": "VALIDE",
+      "v": 6650.0
+     }
+    ],
+    "hwm_eur": {
+     "complet": false,
+     "date": "2026-10-01",
+     "valeur": 6363.636363636
+    },
+    "hwm_usd": {
+     "complet": true,
+     "date": "2026-10-01",
+     "init_verifie": true,
+     "valeur": 7000.0
+    }
+   },
+   "US10Y": {
+    "clotures": [
+     {
+      "date": "2026-12-14",
+      "ok": true,
+      "q": "VALIDE",
+      "v": 4.15
+     }
+    ]
+   },
+   "VIX": {
+    "clotures": [
+     {
+      "date": "2026-12-14",
+      "ok": true,
+      "q": "VALIDE",
+      "v": 17.0
+     }
+    ]
+   }
+  },
+  "patrimoine": {
+   "fa_total": 50000.0,
+   "horodatage": "2026-12-14T20:00:00+00:00",
+   "soldes": {
+    "LIVRET": 7000.0
+   }
+  },
+  "regime": {
+   "dernier": {
+    "brent": 73.0,
+    "date": "2026-12-14",
+    "dates": {
+     "brent": "2026-12-14",
+     "us10y": "2026-12-14",
+     "vix": "2026-12-14"
+    },
+    "us10y": 4.15,
+    "vix": 17.0
+   },
+   "reference": {
+    "brent": 70.0,
+    "date": "2026-06-01",
+    "us10y": 4.0,
+    "vix": 15.0
+   }
+  },
+  "regles": {
+   "R1": {
+    "depuis": "2026-12-14",
+    "etat": "ARMEE",
+    "suivi": {
+     "denominateur": 49545.454545455,
+     "poids": 0.293577982,
+     "seance": "2026-12-14"
+    }
+   },
+   "R12": {
+    "depuis": "2026-12-14",
+    "etat": "EN_ATTENTE"
+   },
+   "R14": {
+    "depuis": "2026-12-14",
+    "emetteurs": {
+     "Acme": {
+      "etat": "DECLENCHEE",
+      "poids_min": 0.3112
+     }
+    },
+    "etat": "DECLENCHEE"
+   },
+   "R2": {
+    "depuis": "2026-12-14",
+    "etat": "ARMEE/ARMEE",
+    "tranches": [
+     {
+      "controle_liquidite": {
+       "ecart_matelas": 1000.0,
+       "matelas": 5000.0,
+       "montant_tranche": 1000.0,
+       "note": "information, ne bloque pas la règle",
+       "solde_apres": 6000.0,
+       "solde_avant": 7000.0,
+       "tranches_comprises": 1000.0
+      },
+      "distance_pt": 0.05,
+      "etat": "ARMEE",
+      "id": "T1"
+     },
+     {
+      "controle_liquidite": {
+       "ecart_matelas": 0.0,
+       "matelas": 5000.0,
+       "montant_tranche": 1000.0,
+       "note": "information, ne bloque pas la règle",
+       "solde_apres": 5000.0,
+       "solde_avant": 7000.0,
+       "tranches_comprises": 2000.0
+      },
+      "distance_pt": 0.15,
+      "etat": "ARMEE",
+      "id": "T2"
+     }
+    ]
+   }
+  },
+  "run_seq": 1,
+  "schema": "etat-pilotage-v3",
+  "version_schema": "3.1.0"
+ },
+ "notifications": [
+  {
+   "id": "E-c01eb7e9f2",
+   "message": "**R14 · Émetteur — DÉCLENCHÉE** (séance du 14/12/2026, réf. E-c01eb7e9f2)\n\n**Verdict :** [[AGENT: une phrase, action conditionnelle, jamais un ordre]]\n\n**Raisonnement**\n- Mesure : 31,12 % ; seuil 30,00 %\n- [[AGENT: cause, données et sources, niveau de confiance]]\n\n**Action conditionnelle :** [[AGENT: si … alors …, impact en € et en points, fiscalité]]\n\n*Aucun ordre n'a été passé. Analyse, pas conseil réglementé.*",
+   "push": "[E-c01eb7e9f2] R14 Émetteur : seuil atteint (Acme ≥ 31,12 %). Voir le rapport."
+  }
+ ],
+ "rapport": [
+  "**Séance de référence : 14/12/2026** · mode OFFICIEL · patrimoine financier 50 000,00 € · [[AGENT: fraîcheur Finary par établissement]]",
+  "",
+  "**Ligne du jour** — ACME 160,00 $ soit 145,45 € (EUR/USD BCE 1,1000) ; poids 29,36 % (Finary 30,00 %) ; distance à 30,0 % : 0,64 pt · S&P 500 : DD_EUR −5,00 % (baisse exacte en EUR, majorant, plus haut EUR incomplet) ; DD_USD −5,00 % ; formule V2 −5,00 % · Prochain : 20/12 (rappel : Fiscalité)",
+  "",
+  "**Régime** — 10 ans US 4,15 % (5 pb vs dernier état ; 15 pb vs 01/06) · Brent 73,0 $ (1,4 % vs dernier état ; 4,3 % vs 01/06) · VIX 17,0 · EUR/USD BCE 1,1000 · Fed : [[AGENT: anticipation du prochain mouvement, source datée]] · pas de rupture (V2)",
+  "",
+  "**Changé depuis la dernière exécution**",
+  "[[AGENT: 5 lignes au plus, à partir de `regles`, `anomalies` et `evenements_crees`]]",
+  "",
+  "| Règle | Valeur | Seuil | Distance | Statut |",
+  "| --- | --- | --- | --- | --- |",
+  "| R1 · Acme | 29,36 % | ≥ 30,0 % | 0,64 pt (cours +3,1 %, soit 150,00 €) | ARMÉE |",
+  "| R2 · Renfort indice | −5,0 % | T1 −10 % ; T2 −20 % | T1 5,0 pt ; T2 15,0 pt | ARMÉE / ARMÉE |",
+  "| R12 · Fiscalité | rappel du 14/12 |  |  | EN ATTENTE |",
+  "| R14 · Émetteur | Acme ≥ 31,12 % | ≥ 30 % | −1,12 pt | DÉCLENCHÉE |",
+  "",
+  "**Fiscalité (R12)** — rappel du jour : l'export des cessions de l'année n'est pas fourni. Demande-le (Finary n'a pas l'historique des cessions).",
+  "",
+  "**Latents CTO (cours Finary) :** ACME 7 000 €",
+  "",
+  "[[AGENT: sources (titre et lien)]]",
+  "",
+  "*Analyse, pas conseil réglementé.*"
+ ],
+ "resultat": {
+  "a_envoyer": [
+   {
+    "cree_le": "2026-12-15T03:00:00+00:00",
+    "detail": "Acme ≥ 31,12 %",
+    "envoye": true,
+    "id": "E-c01eb7e9f2",
+    "notifier": true,
+    "regle": "R14",
+    "seance": "2026-12-14",
+    "type": "DECLENCHEE"
+   }
+  ],
+  "actions_chiffrees": {
+   "R14": {
+    "indisponible": "ligne ou dénominateur absent",
+    "regle": "R14"
+   }
+  },
+  "anomalies": [],
+  "diagnostic": {
+   "brut": 50000.0,
+   "enveloppes": {
+    "CTO": {
+     "poids": 0.3,
+     "valeur": 15000.0
+    },
+    "LIVRET": {
+     "poids": 0.14,
+     "valeur": 7000.0
+    },
+    "PEA": {
+     "poids": 0.56,
+     "valeur": 28000.0
+    }
+   },
+   "fa_total": 50000.0,
+   "latents_cto": {
+    "ACME": 7000.0
+   }
+  },
+  "diagnostic_complet": null,
+  "etat_modifie": true,
+  "etat_normalise": false,
+  "evenements_crees": [
+   "E-c01eb7e9f2"
+  ],
+  "fiscalite_annee": null,
+  "initialisations": [],
+  "mesures": {
+   "_consolide": {
+    "date_expositions": "2026-12-01",
+    "denominateur": 50000.0,
+    "emetteurs": {
+     "Acme": {
+      "direct": 15000.0,
+      "poids_min": 0.3112,
+      "total_min": 15560.0
+     },
+     "Globex": {
+      "direct": 0.0,
+      "poids_min": 0.028,
+      "total_min": 1400.0
+     }
+    }
+   },
+   "dd_eur_spx": {
+    "borne": "majorant, plus haut EUR incomplet",
+    "cles_source": [
+     "SPX",
+     "EURUSD"
+    ],
+    "composantes": [
+     {
+      "cle": "SPX",
+      "date_cible": "2026-12-14",
+      "date_retenue": "2026-12-14",
+      "date_seance": "2026-12-14",
+      "drapeaux": [],
+      "ecart": 0.0,
+      "qualite": "VALIDE",
+      "sources": [
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_a",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_a/SPX",
+        "valeur": 6650.0
+       },
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_b",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_b/SPX",
+        "valeur": 6650.0
+       }
+      ],
+      "valeur": 6650.0,
+      "variation": -0.036231884
+     },
+     {
+      "cle": "EURUSD",
+      "date_cible": "2026-12-14",
+      "date_retenue": "2026-12-14",
+      "date_seance": "2026-12-14",
+      "drapeaux": [],
+      "ecart": 0.0,
+      "qualite": "PROBABLE",
+      "sources": [
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "BCE",
+        "type": "primaire",
+        "url": "https://exemple.invalid/BCE/EURUSD",
+        "valeur": 1.1
+       }
+      ],
+      "valeur": 1.1
+     },
+     {
+      "cle": "SPX_PLUS_HAUT",
+      "qualite": "VALIDE",
+      "sources": [
+       {
+        "extraction": "extrait_textuel",
+        "type": "primaire"
+       }
+      ]
+     }
+    ],
+    "mesure": "baisse exacte en EUR",
+    "plus_haut_eur": {
+     "complet": false,
+     "date": "2026-10-01",
+     "valeur": 6363.636363636
+    },
+    "plus_haut_usd": {
+     "complet": true,
+     "date": "2026-10-01",
+     "init_verifie": true,
+     "valeur": 7000.0
+    },
+    "qualite": "PROBABLE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/SPX",
+      "valeur": 6650.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/SPX",
+      "valeur": 6650.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "BCE",
+      "type": "primaire",
+      "url": "https://exemple.invalid/BCE/EURUSD",
+      "valeur": 1.1
+     }
+    ],
+    "valeur": -0.05,
+    "valeur_eur": 6045.454545455
+   },
+   "dd_eur_spx_formule_v2": {
+    "cles_source": [
+     "SPX",
+     "EURUSD"
+    ],
+    "composantes": [
+     {
+      "cle": "SPX",
+      "date_cible": "2026-12-14",
+      "date_retenue": "2026-12-14",
+      "date_seance": "2026-12-14",
+      "drapeaux": [],
+      "ecart": 0.0,
+      "qualite": "VALIDE",
+      "sources": [
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_a",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_a/SPX",
+        "valeur": 6650.0
+       },
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_b",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_b/SPX",
+        "valeur": 6650.0
+       }
+      ],
+      "valeur": 6650.0,
+      "variation": -0.036231884
+     },
+     {
+      "cle": "EURUSD",
+      "date_cible": "2026-12-14",
+      "date_retenue": "2026-12-14",
+      "date_seance": "2026-12-14",
+      "drapeaux": [],
+      "ecart": 0.0,
+      "qualite": "PROBABLE",
+      "sources": [
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "BCE",
+        "type": "primaire",
+        "url": "https://exemple.invalid/BCE/EURUSD",
+        "valeur": 1.1
+       }
+      ],
+      "valeur": 1.1
+     },
+     {
+      "cle": "SPX_PLUS_HAUT",
+      "qualite": "VALIDE",
+      "sources": [
+       {
+        "extraction": "extrait_textuel",
+        "type": "primaire"
+       }
+      ]
+     }
+    ],
+    "date_fx_plus_haut": "2026-10-01",
+    "fx_plus_haut": 1.1,
+    "mesure": "formule V2",
+    "plus_haut_usd": {
+     "complet": true,
+     "date": "2026-10-01",
+     "init_verifie": true,
+     "valeur": 7000.0
+    },
+    "qualite": "PROBABLE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/SPX",
+      "valeur": 6650.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/SPX",
+      "valeur": 6650.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "BCE",
+      "type": "primaire",
+      "url": "https://exemple.invalid/BCE/EURUSD",
+      "valeur": 1.1
+     }
+    ],
+    "valeur": -0.05
+   },
+   "dd_usd_spx": {
+    "qualite": "PROBABLE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/SPX",
+      "valeur": 6650.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/SPX",
+      "valeur": 6650.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "BCE",
+      "type": "primaire",
+      "url": "https://exemple.invalid/BCE/EURUSD",
+      "valeur": 1.1
+     }
+    ],
+    "valeur": -0.05
+   },
+   "poids_ACME": {
+    "qualite": "PROBABLE",
+    "sources": [
+     {
+      "nom": "Finary",
+      "type": "finary"
+     }
+    ],
+    "valeur": 0.3
+   },
+   "poids_FONDS": {
+    "qualite": "PROBABLE",
+    "sources": [
+     {
+      "nom": "Finary",
+      "type": "finary"
+     }
+    ],
+    "valeur": 0.56
+   },
+   "poids_LIVRET": {
+    "qualite": "PROBABLE",
+    "sources": [
+     {
+      "nom": "Finary",
+      "type": "finary"
+     }
+    ],
+    "valeur": 0.14
+   },
+   "poids_r1": {
+    "cles_source": [
+     "ACME",
+     "EURUSD"
+    ],
+    "composantes": [
+     {
+      "cle": "ACME",
+      "date_cible": "2026-12-14",
+      "date_retenue": "2026-12-14",
+      "date_seance": "2026-12-14",
+      "drapeaux": [],
+      "ecart": 0.0,
+      "qualite": "VALIDE",
+      "sources": [
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_a",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_a/ACME",
+        "valeur": 160.0
+       },
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_b",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_b/ACME",
+        "valeur": 160.0
+       }
+      ],
+      "valeur": 160.0,
+      "variation": 0.012658228
+     },
+     {
+      "cle": "EURUSD",
+      "date_cible": "2026-12-14",
+      "date_retenue": "2026-12-14",
+      "date_seance": "2026-12-14",
+      "drapeaux": [],
+      "ecart": 0.0,
+      "qualite": "PROBABLE",
+      "sources": [
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "BCE",
+        "type": "primaire",
+        "url": "https://exemple.invalid/BCE/EURUSD",
+        "valeur": 1.1
+       }
+      ],
+      "valeur": 1.1
+     }
+    ],
+    "detail": {
+     "cours_eur": 145.454545455,
+     "denominateur_recalcule": 49545.454545455,
+     "ecart_valeur": -454.545454545,
+     "poids": 0.293577982,
+     "poids_finary": 0.3,
+     "valeur_recalculee": 14545.454545455
+    },
+    "hausse_requise": 0.03125,
+    "ligne": "ACME",
+    "prix_seuil_eur": 150.0,
+    "prix_seuil_usd": 165.0,
+    "qualite": "PROBABLE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/ACME",
+      "valeur": 160.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/ACME",
+      "valeur": 160.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "BCE",
+      "type": "primaire",
+      "url": "https://exemple.invalid/BCE/EURUSD",
+      "valeur": 1.1
+     }
+    ],
+    "valeur": 0.293577982
+   },
+   "var_jour_ACME": {
+    "composantes": [
+     {
+      "cle": "ACME",
+      "date_cible": "2026-12-14",
+      "date_retenue": "2026-12-14",
+      "date_seance": "2026-12-14",
+      "drapeaux": [],
+      "ecart": 0.0,
+      "qualite": "VALIDE",
+      "sources": [
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_a",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_a/ACME",
+        "valeur": 160.0
+       },
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_b",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_b/ACME",
+        "valeur": 160.0
+       }
+      ],
+      "valeur": 160.0,
+      "variation": 0.012658228
+     }
+    ],
+    "date": "2026-12-14",
+    "qualite": "VALIDE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/ACME",
+      "valeur": 160.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/ACME",
+      "valeur": 160.0
+     }
+    ],
+    "valeur": 0.012658228
+   },
+   "var_jour_SPX": {
+    "composantes": [
+     {
+      "cle": "SPX",
+      "date_cible": "2026-12-14",
+      "date_retenue": "2026-12-14",
+      "date_seance": "2026-12-14",
+      "drapeaux": [],
+      "ecart": 0.0,
+      "qualite": "VALIDE",
+      "sources": [
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_a",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_a/SPX",
+        "valeur": 6650.0
+       },
+       {
+        "date_obs": "2026-12-14",
+        "extraction": "extrait_textuel",
+        "nom": "src_b",
+        "type": "primaire",
+        "url": "https://exemple.invalid/src_b/SPX",
+        "valeur": 6650.0
+       }
+      ],
+      "valeur": 6650.0,
+      "variation": -0.036231884
+     }
+    ],
+    "date": "2026-12-14",
+    "qualite": "VALIDE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/SPX",
+      "valeur": 6650.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/SPX",
+      "valeur": 6650.0
+     }
+    ],
+    "valeur": -0.036231884
+   }
+  },
+  "mode": {
+   "donnees_j_moins_1": false,
+   "hebdomadaire": false,
+   "jour_ferie_us": false,
+   "maintenant_paris": "2026-12-15T04:00:00+01:00",
+   "maintenant_utc": "2026-12-15T03:00:00+00:00",
+   "mode": "OFFICIEL",
+   "prochaine_seance": "2026-12-15",
+   "raison": "séance cible non traitée",
+   "seance_cible": "2026-12-14",
+   "seance_ecourtee": false,
+   "seances_a_traiter": [
+    "2026-12-14"
+   ]
+  },
+  "origine_etat": "courant",
+  "regime": {
+   "courant": {
+    "brent": 73.0,
+    "date": "2026-12-14",
+    "us10y": 4.15,
+    "vix": 17.0
+   },
+   "derive_v3": false,
+   "eurusd": 1.1,
+   "motifs_v2": [],
+   "motifs_v3": [],
+   "precedent": {
+    "brent": 72.0,
+    "date": "2026-12-11",
+    "us10y": 4.1,
+    "vix": 16.0
+   },
+   "reference": {
+    "brent": 70.0,
+    "date": "2026-06-01",
+    "us10y": 4.0,
+    "vix": 15.0
+   },
+   "rupture_v2": false
+  },
+  "regles": {
+   "R1": {
+    "distance_pt": 0.006422018,
+    "etat": "ARMEE",
+    "evaluee": true,
+    "evenements": [],
+    "mode_observation": false,
+    "notes": [],
+    "regle": "R1",
+    "seuil": 0.3,
+    "valeur": 0.293577982,
+    "verifications": []
+   },
+   "R12": {
+    "etat": "EN_ATTENTE",
+    "evaluee": true,
+    "evenements": [],
+    "mode_observation": false,
+    "notes": [
+     "rappel du 14/12",
+     "prochain : 20/12 (rappel : Fiscalité)"
+    ],
+    "prochain": {
+     "date": "2026-12-20",
+     "libelle": "rappel : Fiscalité"
+    },
+    "regle": "R12",
+    "verifications": []
+   },
+   "R14": {
+    "emetteurs": {
+     "Acme": {
+      "etat": "DECLENCHEE",
+      "poids_min": 0.3112
+     }
+    },
+    "etat": "DECLENCHEE",
+    "evaluee": true,
+    "evenements": [
+     {
+      "detail": "Acme ≥ 31,12 %",
+      "type": "DECLENCHEE"
+     }
+    ],
+    "mode_observation": false,
+    "notes": [
+     "premier émetteur : Acme ≥ 31,12 % (fiches des fonds du 01/12)"
+    ],
+    "premier": "Acme",
+    "regle": "R14",
+    "seuil": 0.3,
+    "valeur": 0.3112,
+    "verifications": []
+   },
+   "R2": {
+    "etat": "ARMEE/ARMEE",
+    "evaluee": true,
+    "evenements": [],
+    "mode_observation": false,
+    "notes": [],
+    "regle": "R2",
+    "tranches": [
+     {
+      "controle_liquidite": {
+       "ecart_matelas": 1000.0,
+       "matelas": 5000.0,
+       "montant_tranche": 1000.0,
+       "note": "information, ne bloque pas la règle",
+       "solde_apres": 6000.0,
+       "solde_avant": 7000.0,
+       "tranches_comprises": 1000.0
+      },
+      "distance_pt": 0.05,
+      "etat": "ARMEE",
+      "id": "T1"
+     },
+     {
+      "controle_liquidite": {
+       "ecart_matelas": 0.0,
+       "matelas": 5000.0,
+       "montant_tranche": 1000.0,
+       "note": "information, ne bloque pas la règle",
+       "solde_apres": 5000.0,
+       "solde_avant": 7000.0,
+       "tranches_comprises": 2000.0
+      },
+      "distance_pt": 0.15,
+      "etat": "ARMEE",
+      "id": "T2"
+     }
+    ],
+    "valeur": -0.05,
+    "verifications": []
+   }
+  },
+  "rodage": false,
+  "rodage_aurait_notifie": [],
+  "sans_etat": false,
+  "seance_non_traitee": false,
+  "seances_integrees": {},
+  "validations": {
+   "ACME": {
+    "cle": "ACME",
+    "date_cible": "2026-12-14",
+    "date_retenue": "2026-12-14",
+    "date_seance": "2026-12-14",
+    "drapeaux": [],
+    "ecart": 0.0,
+    "qualite": "VALIDE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/ACME",
+      "valeur": 160.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/ACME",
+      "valeur": 160.0
+     }
+    ],
+    "valeur": 160.0,
+    "variation": 0.012658228
+   },
+   "BRENT": {
+    "cle": "BRENT",
+    "date_cible": "2026-12-14",
+    "date_retenue": "2026-12-14",
+    "date_seance": "2026-12-14",
+    "drapeaux": [
+     "clôture de la séance précédente inconnue : variation de séance non calculée"
+    ],
+    "ecart": 0.0,
+    "qualite": "VALIDE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/BRENT",
+      "valeur": 73.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/BRENT",
+      "valeur": 73.0
+     }
+    ],
+    "valeur": 73.0
+   },
+   "EURUSD": {
+    "cle": "EURUSD",
+    "date_cible": "2026-12-14",
+    "date_retenue": "2026-12-14",
+    "date_seance": "2026-12-14",
+    "drapeaux": [],
+    "ecart": 0.0,
+    "qualite": "PROBABLE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "BCE",
+      "type": "primaire",
+      "url": "https://exemple.invalid/BCE/EURUSD",
+      "valeur": 1.1
+     }
+    ],
+    "valeur": 1.1
+   },
+   "SPX": {
+    "cle": "SPX",
+    "date_cible": "2026-12-14",
+    "date_retenue": "2026-12-14",
+    "date_seance": "2026-12-14",
+    "drapeaux": [],
+    "ecart": 0.0,
+    "qualite": "VALIDE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/SPX",
+      "valeur": 6650.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/SPX",
+      "valeur": 6650.0
+     }
+    ],
+    "valeur": 6650.0,
+    "variation": -0.036231884
+   },
+   "US10Y": {
+    "cle": "US10Y",
+    "date_cible": "2026-12-14",
+    "date_retenue": "2026-12-14",
+    "date_seance": "2026-12-14",
+    "drapeaux": [
+     "clôture de la séance précédente inconnue : variation de séance non calculée"
+    ],
+    "ecart": 0.0,
+    "qualite": "VALIDE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/US10Y",
+      "valeur": 4.15
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/US10Y",
+      "valeur": 4.15
+     }
+    ],
+    "valeur": 4.15
+   },
+   "VIX": {
+    "cle": "VIX",
+    "date_cible": "2026-12-14",
+    "date_retenue": "2026-12-14",
+    "date_seance": "2026-12-14",
+    "drapeaux": [
+     "clôture de la séance précédente inconnue : variation de séance non calculée"
+    ],
+    "ecart": 0.0,
+    "qualite": "VALIDE",
+    "sources": [
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_a",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_a/VIX",
+      "valeur": 17.0
+     },
+     {
+      "date_obs": "2026-12-14",
+      "extraction": "extrait_textuel",
+      "nom": "src_b",
+      "type": "primaire",
+      "url": "https://exemple.invalid/src_b/VIX",
+      "valeur": 17.0
+     }
+    ],
+    "valeur": 17.0
+   }
+  },
+  "verifications_requises": [],
+  "version_moteur": "3.0.0-rc5"
+ }
+}
