@@ -37,7 +37,7 @@ import statistics
 import sys
 from zoneinfo import ZoneInfo
 
-VERSION = "3.0.0-rc9"
+VERSION = "3.0.0-rc10"
 SCHEMA_ETAT = "etat-pilotage-v3"
 VERSION_SCHEMA_ETAT = "3.1.0"      # 3.1 : booléen envoye, plus d'archives ni de performance (3.0 lu et converti)
 SCHEMA_PARAMS = "params-pilotage-v3"
@@ -996,6 +996,30 @@ def _garde_date_ok(p, ctx):
     return g is None or lire_date(ctx["seance"]) >= lire_date(g)
 
 
+def _seuil_consommation(p, s, t) -> float:
+    """Baisse de solde à partir de laquelle une tranche ÉLIGIBLE est jugée consommée."""
+    if "consommation_baisse_min" in p:
+        return p["consommation_baisse_min"]
+    montant = s.get("montant_effectif") or t["montant"]
+    return p.get("consommation_ratio", 1.0) * (float(montant) if isinstance(montant, (int, float)) else float("inf"))
+
+
+def _clause_fin_periode(p, st, ctx, sortie, evts, notes):
+    """Clause de fin de période : sans baisse atteinte à la date limite, action prévue ou sans objet.
+    Renvoie l'état de la clause (ou None) ; ajoute événements et notes."""
+    clause = p.get("clause_fin_periode")
+    clause_etat = st.get("clause")
+    if clause and not clause_etat and lire_date(ctx["seance"]) > lire_date(clause["date_limite"]):
+        if not any(x.get("seuil_atteint_une_fois") or x["etat"] in ("ELIGIBLE", "CONSOMMEE") for x in sortie):
+            if str(clause.get("statut_validation", "")).startswith("VALIDE"):
+                evts.append({"type": "ELIGIBLE", "detail": "clause de fin de période"})
+                clause_etat = "ELIGIBLE"
+            notes.append(f"fin de période sans baisse de {fmt_pct(-p['tranches'][0]['seuil'], 0)} : {clause['action']}")
+        else:
+            clause_etat = "SANS_OBJET"
+    return clause_etat
+
+
 def eval_tranches(rid, p, st, ctx):
     """R2, R3 — tranches sur drawdown, garde de date, rebond non verrouillé,
     détection de consommation par baisse du solde source."""
@@ -1074,25 +1098,14 @@ def eval_tranches(rid, p, st, ctx):
             if not atteint and ok_q:
                 s["etat"] = "ARMEE"
                 evts.append({"type": "SORTIE_ELIGIBLE", "detail": t["id"]})
-            elif baisse is not None and baisse >= (p["consommation_baisse_min"] if "consommation_baisse_min" in p else
-                                                   p.get("consommation_ratio", 1.0) * float(s.get("montant_effectif") or t["montant"]
-                                                   if isinstance(s.get("montant_effectif") or t["montant"], (int, float)) else float("inf"))):
+            elif baisse is not None and baisse >= _seuil_consommation(p, s, t):
                 notes.append(f"{t['id']} probablement consommée (solde {p['compte_source']} −{fmt_eur(baisse, 0)}) : confirmation demandée")
                 s["probablement_consommee"] = True
         if e0 == "ARMEE" and not atteint and dd <= t["seuil"] + 0.01 and m["qualite"] != "VALIDE":
             verifs.append({"cle": cles_a_verifier(m, [p["mesure"]]), "raison": f"{t['id']} : à moins de 1 pt du seuil"})
         s["distance_pt"] = dd - t["seuil"]
         sortie.append(s)
-    clause = p.get("clause_fin_periode")
-    clause_etat = st.get("clause")
-    if clause and not clause_etat and lire_date(ctx["seance"]) > lire_date(clause["date_limite"]):
-        if not any(x.get("seuil_atteint_une_fois") or x["etat"] in ("ELIGIBLE", "CONSOMMEE") for x in sortie):
-            if str(clause.get("statut_validation", "")).startswith("VALIDE"):
-                evts.append({"type": "ELIGIBLE", "detail": "clause de fin de période"})
-                clause_etat = "ELIGIBLE"
-            notes.append(f"fin de période sans baisse de {fmt_pct(-p['tranches'][0]['seuil'], 0)} : {clause['action']}")
-        else:
-            clause_etat = "SANS_OBJET"
+    clause_etat = _clause_fin_periode(p, st, ctx, sortie, evts, notes)
     r = _res(rid, "/".join(x["etat"] for x in sortie), valeur=dd, tranches=sortie)
     r["evenements"], r["verifications"], r["notes"] = evts, verifs, notes
     if clause_etat:
@@ -1657,23 +1670,9 @@ def seances_par_marche(seance, maintenant=None) -> dict:
     return out
 
 
-def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
-    """Mesures dérivées à partir des observations validées et du relevé Finary.
-
-    Clôtures : conservées pour chaque instrument (10 dernières). En rattrapage, les
-    clôtures des séances manquées, collectées avec leur date, sont intégrées dans
-    l'ordre (plus hauts, fenêtre 52 semaines, variations) ; les règles ne sont
-    évaluées que sur la séance cible. Seule une clôture suffisante pour une
-    transition (qualite_suffit_pour_transition) peut faire monter un plus haut."""
-    mes, nouveaux_marche, valid = {}, copy.deepcopy(etat.get("marche") or {}), {}
-    fin = collecte.get("finary_normalise") or normaliser_finary(collecte.get("finary", {}), params)
-    fa = fin.get("fa_total")
-    lignes = {l["id"]: l for l in fin.get("lignes", [])}
+def _fixings_bce(params, nouveaux_marche, obs) -> dict:
+    """Fixings BCE : chaque taux collecté est rangé à sa propre date de publication."""
     instr = params.get("instruments", {})
-    obs = collecte.get("observations", [])
-    seances = seances_par_marche(seance, maintenant)
-    mes["_initialisations"] = appliquer_initialisations(params, nouveaux_marche, collecte, seance)
-    # Fixings BCE : chaque taux collecté est rangé à sa propre date de publication
     fixings = nouveaux_marche.setdefault("EURUSD", {}).setdefault("fixings", {})
     for k, v in ((params.get("fixings_initiaux") or {}).items()):
         fixings.setdefault(k, v)
@@ -1681,7 +1680,14 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
         vf = valider_observations(obs, "EURUSD", d_obs, "change", exigences=instr.get("EURUSD"))
         if vf.get("valeur") is not None and vf["qualite"] in ("VALIDE", "PROBABLE"):
             fixings[d_obs] = vf["valeur"]
-    # Validation de chaque donnée attendue, séances manquées comprises
+    return fixings
+
+
+def _valider_instruments(params, nouveaux_marche, obs, seances, seance) -> tuple:
+    """Valide chaque donnée attendue, séances manquées comprises, et range les clôtures
+    retenues (10 dernières). Renvoie (valid, nouvelles, integrees)."""
+    instr = params.get("instruments", {})
+    valid = {}
     nouvelles, integrees = {}, {}
     for cle, d in instr.items():
         marche = d.get("marche", "XNYS")
@@ -1713,9 +1719,12 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
         m["clotures"] = cl[-10:]
         valid[cle] = v
         nouvelles[cle] = ajout
-    mes["_seances_integrees"] = integrees
+    return valid, nouvelles, integrees
+
+
+def _mesures_spx(mes, nouveaux_marche, valid, nouvelles, fixings) -> None:
+    """S&P 500 : plus hauts USD et EUR (incrémentaux) et baisse exacte en EUR, qui fait foi pour R2 (D8)."""
     fx = valid.get("EURUSD", {})
-    # S&P 500 : plus hauts USD et EUR (incrémentaux) et baisse exacte en EUR, qui fait foi pour R2 (D8)
     spx = valid.get("SPX", {})
     m = nouveaux_marche.setdefault("SPX", {})
     ph = m.get("plus_haut_verifie")
@@ -1755,7 +1764,11 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
                                  "composantes": [spx, fx, comp_ph],
                                  "plus_haut_eur": hwm_eur, "plus_haut_usd": hwm_usd, "valeur_eur": eurv,
                                  "mesure": "baisse exacte en EUR"}
-    # Drawdown des instruments suivis en plus haut historique (paramètre suivi_plus_haut) : mesure dd_<clé>
+
+
+def _mesures_plus_haut_suivi(mes, params, nouveaux_marche, valid, nouvelles) -> None:
+    """Drawdown des instruments suivis en plus haut historique (paramètre suivi_plus_haut) : mesure dd_<clé>."""
+    instr = params.get("instruments", {})
     for cle, d in instr.items():
         if not d.get("suivi_plus_haut"):
             continue
@@ -1772,7 +1785,11 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
             mes[f"dd_{cle}"] = {"valeur": None, "qualite": "MANQUANTE",
                                 "note": f"plus haut de {cle} non initialisé sur une source vérifiée" if not h.get("init_verifie")
                                 else f"clôture de {cle} manquante"}
-    # Poids recalculé de la ligne surveillée par R1, prix seuil exact, dérive depuis le dernier état
+
+
+def _mesures_poids_surveille(mes, params, etat, valid, lignes, fa, seance) -> None:
+    """Poids recalculé de la ligne surveillée par R1, prix seuil exact, dérive depuis le dernier état."""
+    fx = valid.get("EURUSD", {})
     for rid, rp in params.get("regles", {}).items():
         if rp["type"] == "seuil_poids":
             lig = lignes.get(rp["ligne"])
@@ -1795,7 +1812,10 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
                     der["cause"] = ("reste du patrimoine" if abs(der["effet_reste"]) > abs(der["effet_ligne"]) else "ligne")
                     mm["derive"] = der
                 mes[rp["mesure"]] = mm
-    # Poids Finary de chaque ligne, variations de séance
+
+
+def _mesures_poids_et_variations(mes, lignes, fa, valid) -> None:
+    """Poids Finary de chaque ligne et variations de séance."""
     if fa:
         for lid, l in lignes.items():
             mes[f"poids_{lid}"] = {"valeur": float(l["valeur_eur"]) / fa, "qualite": "PROBABLE",
@@ -1804,7 +1824,10 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
         if v.get("variation") is not None:
             mes[f"var_jour_{cle}"] = {"valeur": v["variation"], "qualite": v["qualite"], "sources": v["sources"],
                                       "composantes": [v], "date": v.get("date_seance")}
-    # Ratios de prix pour les renforts (R7, R8) et cours de revue (R9)
+
+
+def _mesures_renforts(mes, params, nouveaux_marche, valid, nouvelles) -> None:
+    """Ratios de prix pour les renforts (R7, R8) et cours de revue (R9)."""
     for rid, rp in params.get("regles", {}).items():
         if rp["type"] == "renfort":
             c = valid.get(rp["instrument"], {})
@@ -1839,6 +1862,31 @@ def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
             c = valid.get(rp["instrument"], {})
             if c.get("valeur") is not None:
                 mes[rp["mesure_cours"]] = {"valeur": c["valeur"], "qualite": c["qualite"], "sources": c["sources"]}
+
+
+def calculer_mesures(params, etat, collecte, seance, maintenant=None) -> tuple:
+    """Mesures dérivées à partir des observations validées et du relevé Finary.
+
+    Clôtures : conservées pour chaque instrument (10 dernières). En rattrapage, les
+    clôtures des séances manquées, collectées avec leur date, sont intégrées dans
+    l'ordre (plus hauts, fenêtre 52 semaines, variations) ; les règles ne sont
+    évaluées que sur la séance cible. Seule une clôture suffisante pour une
+    transition (qualite_suffit_pour_transition) peut faire monter un plus haut."""
+    mes, nouveaux_marche = {}, copy.deepcopy(etat.get("marche") or {})
+    fin = collecte.get("finary_normalise") or normaliser_finary(collecte.get("finary", {}), params)
+    fa = fin.get("fa_total")
+    lignes = {l["id"]: l for l in fin.get("lignes", [])}
+    obs = collecte.get("observations", [])
+    seances = seances_par_marche(seance, maintenant)
+    mes["_initialisations"] = appliquer_initialisations(params, nouveaux_marche, collecte, seance)
+    fixings = _fixings_bce(params, nouveaux_marche, obs)
+    valid, nouvelles, integrees = _valider_instruments(params, nouveaux_marche, obs, seances, seance)
+    mes["_seances_integrees"] = integrees
+    _mesures_spx(mes, nouveaux_marche, valid, nouvelles, fixings)
+    _mesures_plus_haut_suivi(mes, params, nouveaux_marche, valid, nouvelles)
+    _mesures_poids_surveille(mes, params, etat, valid, lignes, fa, seance)
+    _mesures_poids_et_variations(mes, lignes, fa, valid)
+    _mesures_renforts(mes, params, nouveaux_marche, valid, nouvelles)
     return mes, nouveaux_marche, valid
 
 
@@ -2198,6 +2246,129 @@ def diagnostic_leger(fin: dict, params: dict) -> dict:
             "enveloppes": {k: {"valeur": v, "poids": v / fa if fa else None} for k, v in sorted(env.items(), key=lambda kv: -kv[1])}}
 
 
+def _compter_donnees_critiques(params, etat, officiel, seance, valid, fin) -> list:
+    """Compteur de jours consécutifs sans donnée critique ; renvoie les clés à notifier (2e jour)."""
+    meta_compteurs = etat.setdefault("compteurs", {})
+    compteurs = meta_compteurs.setdefault("manquant", {})
+    deja_compte = meta_compteurs.get("seance_comptee") == seance      # une séance ne compte qu'une fois
+    alertes_donnees = []
+    valid_c = dict(valid)
+    valid_c["FINARY"] = {"valeur": fin.get("fa_total"), "qualite": "PROBABLE" if fin.get("fa_total") else "MANQUANTE"}
+    for cle in params.get("donnees_critiques", []) + ["FINARY"]:
+        v = valid_c.get(cle) or {}
+        if v.get("valeur") is None or v.get("qualite") in ("MANQUANTE", "REJETEE", "DIVERGENTE"):
+            if officiel and not deja_compte:
+                compteurs[cle] = compteurs.get(cle, 0) + 1
+                if compteurs[cle] == 2:
+                    alertes_donnees.append(cle)      # une seule notification, au 2e jour consécutif
+        else:
+            compteurs[cle] = 0
+    if officiel:
+        meta_compteurs["seance_comptee"] = seance
+    return alertes_donnees
+
+
+def _regime_du_jour(params, etat0, valid, seance) -> tuple:
+    """Valeurs du jour (10 ans, Brent, VIX) et rupture par rapport au dernier état."""
+    reg_cour = {}
+    for k, cle in (("us10y", "US10Y"), ("brent", "BRENT"), ("vix", "VIX")):
+        v = valid.get(cle) or {}
+        reg_cour[k] = v.get("valeur") if v.get("qualite") not in ("MANQUANTE", "REJETEE", "DIVERGENTE", "DOUTEUSE") else None
+    reg_cour["date"] = seance
+    reg_prec = (etat0.get("regime") or {}).get("dernier")
+    reg = rupture_regime(reg_cour, reg_prec, params.get("regime", {}).get("seuils", {
+        "us10y_pb": 25, "brent_pct": 0.15, "vix_haut": 40, "vix_bas": 20}))
+    reg.update({"courant": reg_cour, "precedent": reg_prec, "eurusd": (valid.get("EURUSD") or {}).get("valeur")})
+    return reg, reg_cour
+
+
+def _evenements_du_run(params, resultats, reg, alertes_donnees, seance, maintenant, sans_etat) -> list:
+    """Événements créés par l'exécution : règles, rupture de régime, données critiques manquantes."""
+    nouveaux = []
+    for rid, r in resultats.items():
+        for ev in r["evenements"]:
+            notif = ev["type"] in EVENEMENTS_NOTIFIES and not r.get("mode_observation")
+            if ev["type"] == "SORTIE_ELIGIBLE":
+                notif = bool(params.get("notifier_sortie_eligible", False))
+            evt = {"id": cle_evenement(rid, ev["type"], seance, ev.get("detail", "")), "regle": rid,
+                   "type": ev["type"], "detail": ev.get("detail", ""), "seance": seance,
+                   "notifier": notif, "cree_le": maintenant.isoformat()}
+            nouveaux.append(evt)
+    if reg["rupture"]:
+        nouveaux.append({"id": cle_evenement("REGIME", "RUPTURE_REGIME", seance), "regle": "§5",
+                         "type": "RUPTURE_REGIME", "detail": " ; ".join(reg["motifs"]), "seance": seance,
+                         "notifier": True, "cree_le": maintenant.isoformat()})
+    for cle in alertes_donnees:
+        nouveaux.append({"id": cle_evenement("DONNEES", "DONNEE_CRITIQUE_MANQUANTE", seance, cle), "regle": "§2",
+                         "type": "DONNEE_CRITIQUE_MANQUANTE", "detail": cle, "seance": seance,
+                         "notifier": True, "cree_le": maintenant.isoformat()})
+    if sans_etat:
+        for e in nouveaux:
+            e["sans_etat"] = True
+    return nouveaux
+
+
+def _maj_etat_regles(etat, params, resultats, mesures, mode, seance) -> None:
+    """Mise à jour de l'état de chaque règle (statut, depuis, suivi du poids)."""
+    for rid, r in resultats.items():
+        prec = etat.setdefault("regles", {}).get(rid, {}) or {}
+        nv = {k: v for k, v in r.items() if k in ("etat", "tranches", "dernier_notifie", "publication_notifiee", "lignes", "cible",
+                                                  "revue", "clause", "emetteurs")}
+        nv["etat"] = r["etat"] if r.get("evaluee", True) else prec.get("etat", r["etat"])
+        if nv.get("etat") != prec.get("etat"):
+            nv["depuis"] = seance
+        else:
+            nv["depuis"] = prec.get("depuis", seance)
+        for k in ("dernier_notifie", "publication_notifiee", "reference", "criteres_remplis", "suivi"):
+            if k not in nv and k in prec:
+                nv[k] = prec[k]
+        if r.get("criteres_remplis") is not None:
+            nv["criteres_remplis"] = r["criteres_remplis"]
+        pm = params["regles"][rid]
+        mw = mesures.get(pm.get("mesure", "")) if pm["type"] == "seuil_poids" else None
+        if mw and mw.get("valeur") is not None and mode["mode"] in ("OFFICIEL", "RATTRAPAGE"):
+            nv["suivi"] = {"seance": seance, "poids": mw["valeur"],
+                           "denominateur": mw["detail"]["denominateur_recalcule"]}
+        etat["regles"][rid] = nv
+
+
+def _regime_pour_etat(etat0, reg_cour, seance) -> dict:
+    """Dernier régime connu : une valeur absente ne remplace pas la dernière valeur relevée."""
+    dernier0 = (etat0.get("regime") or {}).get("dernier") or {}
+    dernier = dict(dernier0)
+    for k in ("us10y", "brent", "vix"):
+        if reg_cour.get(k) is not None:          # une valeur absente ne remplace pas la dernière connue
+            dernier[k] = reg_cour[k]
+            dernier.setdefault("dates", {})
+            dernier["dates"] = dict(dernier.get("dates") or {}, **{k: seance})
+    dernier["date"] = seance if any(reg_cour.get(k) is not None for k in ("us10y", "brent", "vix")) else dernier0.get("date")
+    return {"dernier": dernier}
+
+
+def _maj_anomalies(etat0, anomalies, collecte, seance) -> list:
+    """Anomalies héritées de la V2 non résolues, plus celles du run (date d'ouverture conservée)."""
+    resolues = set(collecte.get("anomalies_resolues", []))
+    anciennes = {a.get("code", "") + "|" + a.get("texte", "")[:40]: a for a in etat0.get("anomalies", [])}
+    nouvelles = [a for a in etat0.get("anomalies", []) if a.get("origine") == "V2" and a.get("id") not in resolues]
+    for a in anomalies:
+        k = a.get("code", "") + "|" + a.get("texte", "")[:40]
+        prec = anciennes.get(k)
+        nouvelles.append(dict(a, ouverte_le=(prec or {}).get("ouverte_le", seance)))
+    return nouvelles
+
+
+def _verifications_requises(params, resultats, valid) -> list:
+    """Vérifications demandées par les règles, plus recoupement ou source primaire manquants."""
+    verifs = [v for r in resultats.values() for v in r.get("verifications", [])]
+    for cle in params.get("donnees_critiques", []):
+        v = valid.get(cle) or {}
+        if v.get("recoupement_insuffisant") and not any(cle in x.get("cle", []) for x in verifs):
+            verifs.append({"cle": [cle], "raison": "recoupement exigé par la V2 §2 : " + v["recoupement_insuffisant"]})
+        elif v.get("valeur") is not None and not qualite_suffit_pour_transition(v) and not any(cle in x.get("cle", []) for x in verifs):
+            verifs.append({"cle": [cle], "raison": "source primaire citée telle quelle, ou seconde source, nécessaire"})
+    return verifs
+
+
 def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: list | None = None) -> dict:
     """Pipeline complet d'une exécution. Ne modifie pas ses arguments."""
     params = charger_params(params)
@@ -2231,25 +2402,8 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
            "soldes_precedents": (etat0.get("patrimoine") or {}).get("soldes"),
            "lignes": fin.get("lignes", []), "seance_precedente_officielle": etat0.get("derniere_seance_officielle")}
     resultats = evaluer_regles(params.get("regles", {}), etat0.get("regles", {}), ctx)
-    # Données critiques manquantes : compteur de jours consécutifs
-    meta_compteurs = etat.setdefault("compteurs", {})
-    compteurs = meta_compteurs.setdefault("manquant", {})
     officiel = mode["mode"] in ("OFFICIEL", "RATTRAPAGE")
-    deja_compte = meta_compteurs.get("seance_comptee") == seance      # une séance ne compte qu'une fois
-    alertes_donnees = []
-    valid_c = dict(valid)
-    valid_c["FINARY"] = {"valeur": fin.get("fa_total"), "qualite": "PROBABLE" if fin.get("fa_total") else "MANQUANTE"}
-    for cle in params.get("donnees_critiques", []) + ["FINARY"]:
-        v = valid_c.get(cle) or {}
-        if v.get("valeur") is None or v.get("qualite") in ("MANQUANTE", "REJETEE", "DIVERGENTE"):
-            if officiel and not deja_compte:
-                compteurs[cle] = compteurs.get(cle, 0) + 1
-                if compteurs[cle] == 2:
-                    alertes_donnees.append(cle)      # une seule notification, au 2e jour consécutif
-        else:
-            compteurs[cle] = 0
-    if officiel:
-        meta_compteurs["seance_comptee"] = seance
+    alertes_donnees = _compter_donnees_critiques(params, etat, officiel, seance, valid, fin)
     # Aucune donnée de marché critique pour la séance cible : la séance n'est pas marquée traitée,
     # une exécution ultérieure (même soir ou lendemain) la reprendra.
     critiques_marche = [c for c in params.get("donnees_critiques", []) if c in params.get("instruments", {})
@@ -2258,39 +2412,9 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
     if seance_vide:
         anomalies.append({"code": "SEANCE_SANS_DONNEES", "gravite": "HAUTE",
                           "texte": f"aucune donnée de marché critique pour la séance du {fmt_date(seance)} : séance non marquée comme traitée"})
-    # Régime
-    reg_cour = {}
-    for k, cle in (("us10y", "US10Y"), ("brent", "BRENT"), ("vix", "VIX")):
-        v = valid.get(cle) or {}
-        reg_cour[k] = v.get("valeur") if v.get("qualite") not in ("MANQUANTE", "REJETEE", "DIVERGENTE", "DOUTEUSE") else None
-    reg_cour["date"] = seance
-    reg_prec = (etat0.get("regime") or {}).get("dernier")
-    reg = rupture_regime(reg_cour, reg_prec, params.get("regime", {}).get("seuils", {
-        "us10y_pb": 25, "brent_pct": 0.15, "vix_haut": 40, "vix_bas": 20}))
-    reg.update({"courant": reg_cour, "precedent": reg_prec, "eurusd": (valid.get("EURUSD") or {}).get("valeur")})
-    # Événements et boîte d'envoi
-    nouveaux = []
+    reg, reg_cour = _regime_du_jour(params, etat0, valid, seance)
     ecrire = mode["mode"] in ("OFFICIEL", "RATTRAPAGE", "ALLEGE")
-    for rid, r in resultats.items():
-        for ev in r["evenements"]:
-            notif = ev["type"] in EVENEMENTS_NOTIFIES and not r.get("mode_observation")
-            if ev["type"] == "SORTIE_ELIGIBLE":
-                notif = bool(params.get("notifier_sortie_eligible", False))
-            evt = {"id": cle_evenement(rid, ev["type"], seance, ev.get("detail", "")), "regle": rid,
-                   "type": ev["type"], "detail": ev.get("detail", ""), "seance": seance,
-                   "notifier": notif, "cree_le": maintenant.isoformat()}
-            nouveaux.append(evt)
-    if reg["rupture"]:
-        nouveaux.append({"id": cle_evenement("REGIME", "RUPTURE_REGIME", seance), "regle": "§5",
-                         "type": "RUPTURE_REGIME", "detail": " ; ".join(reg["motifs"]), "seance": seance,
-                         "notifier": True, "cree_le": maintenant.isoformat()})
-    for cle in alertes_donnees:
-        nouveaux.append({"id": cle_evenement("DONNEES", "DONNEE_CRITIQUE_MANQUANTE", seance, cle), "regle": "§2",
-                         "type": "DONNEE_CRITIQUE_MANQUANTE", "detail": cle, "seance": seance,
-                         "notifier": True, "cree_le": maintenant.isoformat()})
-    if sans_etat:
-        for e in nouveaux:
-            e["sans_etat"] = True
+    nouveaux = _evenements_du_run(params, resultats, reg, alertes_donnees, seance, maintenant, sans_etat)
     crees = []
     a_envoyer = []
     if ecrire:
@@ -2298,39 +2422,11 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
             ev, cree = ajouter_evenement(etat, e)
             if cree:
                 crees.append(ev["id"])
-        # Mise à jour de l'état des règles
-        for rid, r in resultats.items():
-            prec = etat.setdefault("regles", {}).get(rid, {}) or {}
-            nv = {k: v for k, v in r.items() if k in ("etat", "tranches", "dernier_notifie", "publication_notifiee", "lignes", "cible",
-                                                      "revue", "clause", "emetteurs")}
-            nv["etat"] = r["etat"] if r.get("evaluee", True) else prec.get("etat", r["etat"])
-            if nv.get("etat") != prec.get("etat"):
-                nv["depuis"] = seance
-            else:
-                nv["depuis"] = prec.get("depuis", seance)
-            for k in ("dernier_notifie", "publication_notifiee", "reference", "criteres_remplis", "suivi"):
-                if k not in nv and k in prec:
-                    nv[k] = prec[k]
-            if r.get("criteres_remplis") is not None:
-                nv["criteres_remplis"] = r["criteres_remplis"]
-            pm = params["regles"][rid]
-            mw = mesures.get(pm.get("mesure", "")) if pm["type"] == "seuil_poids" else None
-            if mw and mw.get("valeur") is not None and mode["mode"] in ("OFFICIEL", "RATTRAPAGE"):
-                nv["suivi"] = {"seance": seance, "poids": mw["valeur"],
-                               "denominateur": mw["detail"]["denominateur_recalcule"]}
-            etat["regles"][rid] = nv
+        _maj_etat_regles(etat, params, resultats, mesures, mode, seance)
         etat["marche"] = marche
         if collecte.get("expositions"):
             etat.setdefault("expositions", {}).update(collecte["expositions"])
-        dernier0 = (etat0.get("regime") or {}).get("dernier") or {}
-        dernier = dict(dernier0)
-        for k in ("us10y", "brent", "vix"):
-            if reg_cour.get(k) is not None:          # une valeur absente ne remplace pas la dernière connue
-                dernier[k] = reg_cour[k]
-                dernier.setdefault("dates", {})
-                dernier["dates"] = dict(dernier.get("dates") or {}, **{k: seance})
-        dernier["date"] = seance if any(reg_cour.get(k) is not None for k in ("us10y", "brent", "vix")) else dernier0.get("date")
-        etat["regime"] = {"dernier": dernier}
+        etat["regime"] = _regime_pour_etat(etat0, reg_cour, seance)
         if fin:
             suivis = {p.get("compte_source") for p in params.get("regles", {}).values() if p.get("compte_source")}
             suivis.add((params.get("liquidite") or {}).get("compte_matelas"))
@@ -2339,14 +2435,7 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
         if mode["mode"] in ("OFFICIEL", "RATTRAPAGE") and not seance_vide:
             etat["derniere_seance_officielle"] = seance
         etat["run_seq"] = int(etat0.get("run_seq", 0)) + 1
-        resolues = set(collecte.get("anomalies_resolues", []))
-        anciennes = {a.get("code", "") + "|" + a.get("texte", "")[:40]: a for a in etat0.get("anomalies", [])}
-        nouvelles = [a for a in etat0.get("anomalies", []) if a.get("origine") == "V2" and a.get("id") not in resolues]
-        for a in anomalies:
-            k = a.get("code", "") + "|" + a.get("texte", "")[:40]
-            prec = anciennes.get(k)
-            nouvelles.append(dict(a, ouverte_le=(prec or {}).get("ouverte_le", seance)))
-        etat["anomalies"] = nouvelles
+        etat["anomalies"] = _maj_anomalies(etat0, anomalies, collecte, seance)
         etat.setdefault("journal_runs", []).append({"run_id": run.get("run_id"), "instant": maintenant.isoformat(),
                                                     "mode": mode["mode"], "seance": seance,
                                                     "evenements_crees": crees, "version_moteur": VERSION})
@@ -2354,13 +2443,7 @@ def executer(params: dict, etat_prec: dict | None, collecte: dict, sauvegardes: 
         purger_evenements(etat, seance)
         a_envoyer = prendre_a_envoyer(etat, seance)    # marqués envoyés avant le scellement
         sceller(etat)
-    verifs = [v for r in resultats.values() for v in r.get("verifications", [])]
-    for cle in params.get("donnees_critiques", []):
-        v = valid.get(cle) or {}
-        if v.get("recoupement_insuffisant") and not any(cle in x.get("cle", []) for x in verifs):
-            verifs.append({"cle": [cle], "raison": "recoupement exigé par la V2 §2 : " + v["recoupement_insuffisant"]})
-        elif v.get("valeur") is not None and not qualite_suffit_pour_transition(v) and not any(cle in x.get("cle", []) for x in verifs):
-            verifs.append({"cle": [cle], "raison": "source primaire citée telle quelle, ou seconde source, nécessaire"})
+    verifs = _verifications_requises(params, resultats, valid)
     diag = diagnostic_leger(fin, params) if fin else {}
     fin_rev = revaloriser(fin, mesures) if fin else {}
     actions = {}

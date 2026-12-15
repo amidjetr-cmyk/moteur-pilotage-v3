@@ -280,6 +280,28 @@ class Tranches(unittest.TestCase):
                     soldes={"LIVRET": 6000.0}, soldes_precedents={"LIVRET": 7000.0})
         self.assertTrue(r["tranches"][0].get("probablement_consommee"))
 
+    def test_consommation_seuil_explicite_et_ratio(self):
+        st = {"tranches": [{"id": "T1", "etat": "ELIGIBLE"}]}
+        soldes = {"soldes": {"LIVRET": 6600.0}, "soldes_precedents": {"LIVRET": 7000.0}}      # baisse de 400
+        for extra, attendu in (({"consommation_baisse_min": 300.0}, True), ({"consommation_baisse_min": 500.0}, False),
+                               ({"consommation_ratio": 0.3}, True), ({"consommation_ratio": 0.5}, False)):
+            r = m.eval_tranches("R2", dict(self.P, **extra), st, ctx(mesures={"dd": mes(-0.12)}, **soldes))
+            self.assertEqual(bool(r["tranches"][0].get("probablement_consommee")), attendu, extra)
+
+    def test_clause_fin_periode(self):
+        p = dict(self.P, clause_fin_periode={"date_limite": "2026-12-31", "action": "acheter", "statut_validation": "VALIDE"})
+        avant = m.eval_tranches("R2", p, {}, ctx(mesures={"dd": mes(-0.02)}, seance="2026-12-30"))
+        self.assertNotIn("clause", avant)
+        apres = m.eval_tranches("R2", p, {}, ctx(mesures={"dd": mes(-0.02)}, seance="2027-01-04"))
+        self.assertEqual((apres["clause"], types_evts(apres)), ("ELIGIBLE", ["ELIGIBLE"]))
+        self.assertTrue(any("fin de période" in n for n in apres["notes"]))
+        p2 = dict(p, clause_fin_periode=dict(p["clause_fin_periode"], statut_validation="PROPOSITION"))
+        prop = m.eval_tranches("R2", p2, {}, ctx(mesures={"dd": mes(-0.02)}, seance="2027-01-04"))
+        self.assertEqual((prop.get("clause"), types_evts(prop)), (None, []))
+        touchee = m.eval_tranches("R2", p, {"tranches": [{"id": "T1", "seuil_atteint_une_fois": True, "etat": "ARMEE"}]},
+                                  ctx(mesures={"dd": mes(-0.02)}, seance="2027-01-04"))
+        self.assertEqual(touchee["clause"], "SANS_OBJET")
+
     def test_plafond_matelas(self):
         p = dict(self.P, plafond_matelas=True)
         r = m.eval_tranches("R2", p, {}, ctx(mesures={"dd": mes(-0.12)}, soldes={"LIVRET": 7000.0},
