@@ -193,6 +193,19 @@ class Qualite(unittest.TestCase):
         r = m.valider_observations([obs("X", 100, self.D, type_="secondaire", extraction="resume_modele")], "X", self.D, "indice")
         self.assertEqual(r["qualite"], "DOUTEUSE")
 
+    def test_deux_resumes_du_modele_ne_valident_pas(self):
+        """D9 : deux résumés concordants restent DOUTEUSE ; un extrait textuel suffit à valider."""
+        def res(*sources):
+            obs_ = [obs("X", v, self.D, nom, type_=t, extraction=e) for nom, t, e, v in sources]
+            r = m.valider_observations(obs_, "X", self.D, "indice")
+            return r["qualite"], m.qualite_suffit_pour_transition(r)
+        R, T = "resume_modele", "extrait_textuel"
+        self.assertEqual(res(("a", "secondaire", R, 100), ("b", "secondaire", R, 100.05)), ("DOUTEUSE", False))
+        self.assertEqual(res(("a", "primaire", R, 100), ("b", "secondaire", R, 100.05)), ("DOUTEUSE", False))
+        self.assertEqual(res(("a", "secondaire", R, 100), ("b", "secondaire", T, 100.05)), ("VALIDE", True))
+        self.assertEqual(res(("a", "secondaire", T, 100), ("b", "secondaire", T, 100.05)), ("VALIDE", True))
+        self.assertEqual(res(("a", "secondaire", R, 100), ("b", "secondaire", R, 102)), ("DIVERGENTE", False))
+
     def test_recoupement_insuffisant(self):
         r = m.valider_observations([obs("X", 100, self.D)], "X", self.D, "indice", exigences={"sources_min": 2})
         self.assertIn("recoupement_insuffisant", r)

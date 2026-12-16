@@ -37,7 +37,7 @@ import statistics
 import sys
 from zoneinfo import ZoneInfo
 
-VERSION = "3.0.0-rc11"
+VERSION = "3.0.0-rc12"
 SCHEMA_ETAT = "etat-pilotage-v3"
 VERSION_SCHEMA_ETAT = "3.1.0"      # 3.1 : booléen envoye, plus d'archives ni de performance (3.0 lu et converti)
 SCHEMA_PARAMS = "params-pilotage-v3"
@@ -409,7 +409,8 @@ def valider_observations(observations, cle, date_cible, nature, precedent=None,
                          anteriorite_max_jours=0, exigences=None) -> dict:
     """Agrège les observations d'une donnée et lui attribue une qualité.
 
-    VALIDE     ≥ 2 sources distinctes concordantes (tolérance par nature)
+    VALIDE     ≥ 2 sources distinctes concordantes (tolérance par nature), dont une au moins
+               n'est pas un résumé du modèle (D9)
     PROBABLE   1 source primaire, Finary, ou secondaire citée textuellement
     DOUTEUSE   1 source secondaire résumée par un modèle, ou variation hors bornes
     DIVERGENTE sources en désaccord au-delà de la tolérance
@@ -456,6 +457,9 @@ def valider_observations(observations, cle, date_cible, nature, precedent=None,
         if ecart <= tol + 1e-12:
             res["qualite"] = "VALIDE"
             res["valeur"] = float(primaires[0]["valeur"]) if primaires else med
+            if all(o.get("extraction", "extrait_textuel") == "resume_modele" for o in ok):
+                res["qualite"] = "DOUTEUSE"      # D9 : deux résumés du modèle ne suffisent jamais
+                res["drapeaux"].append("sources concordantes mais toutes résumées par le modèle : non vérifiable")
         else:
             res["qualite"] = "DIVERGENTE"
             res["drapeaux"].append(f"écart {fmt_pct(ecart, 3)} > tolérance {fmt_pct(tol, 3)}" if nature not in NATURES_ABSOLUES

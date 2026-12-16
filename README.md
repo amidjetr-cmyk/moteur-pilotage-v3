@@ -24,6 +24,7 @@ python3 -I moteur_v3.py controle-bloc --fichier sortie/etat.json --h <h>  # cont
 - Baisse du S&P 500 en EUR : une seule mesure, `dd_eur_spx` (baisse exacte, D8) ; la formule V2 est retirée. Régime : comparaison au dernier état seulement (`regime.rupture`, `regime.motifs`).
 - Plus de simulations de décisions dans le diagnostic hebdomadaire (`simulations_decisions` est ignoré).
 - Une seule sauvegarde (N−1). Depuis rc9, un état au format antérieur à rc5 (événements avec `statut`) n'est plus converti : il est invalide et la sauvegarde ou l'état vide prend le relais. La commande `migrer-v2` est supprimée.
+- Qualité des données : VALIDE exige au moins deux sources concordantes dont une n'est pas un résumé du modèle (`extraction` ≠ `resume_modele`) ; sinon DOUTEUSE, sans transition d'état possible (D9).
 - Valeurs par défaut des paramètres (dans le moteur) : scénarios de stress, seuils de rupture de régime (`regime.seuils`), identifiant de la ligne du compte courant (`liquidite.compte_courant`). Un bloc privé les surcharge.
 - `executer` refuse des paramètres dont l'empreinte diffère de celle annoncée par le prompt.
 
